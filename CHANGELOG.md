@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.2] - 2026-12-03
+
+Publishes the live ISO that 3.0.1 built but left out. The program is the same
+as 3.0.1.
+
 ### Fixed
 
 - **The 3.0.1 release published without its live ISO**, though the build had
@@ -461,7 +466,8 @@ Initial release of DriveWipe.
 - **Test suite**: 130 tests covering types, config, errors, patterns, PRNG, aligned buffers, wipe sessions, verification, cancellation, method registry, and report serialization.
 - GitHub Actions CI (build, test, clippy, fmt, docs, security audit) across Linux, macOS, and Windows.
 
-[Unreleased]: https://github.com/KodyDennon/DriveWipe/compare/v3.0.1...HEAD
+[Unreleased]: https://github.com/KodyDennon/DriveWipe/compare/v3.0.2...HEAD
+[3.0.2]: https://github.com/KodyDennon/DriveWipe/compare/v3.0.1...v3.0.2
 [3.0.1]: https://github.com/KodyDennon/DriveWipe/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/KodyDennon/DriveWipe/compare/v2.0.4...v3.0.0
 [2.0.4]: https://github.com/KodyDennon/DriveWipe/compare/v2.0.3...v2.0.4
