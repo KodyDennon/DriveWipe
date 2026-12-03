@@ -47,7 +47,7 @@ ARCHIVE="DriveWipe-${TAG}-${PLATFORM}.tar.gz"
 mkdir -p "$WORK/serve/$TAG" "$WORK/stage"
 cp "$BINARY" "$WORK/stage/drivewipe"
 cp "$INSTALL_SH" "$WORK/stage/install.sh"
-echo "license" > "$WORK/stage/LICENSE.md"
+echo "license" > "$WORK/stage/LICENSE-MIT"
 tar czf "$WORK/serve/$TAG/$ARCHIVE" -C "$WORK/stage" .
 
 ( cd "$WORK/serve/$TAG" && sha256sum "$ARCHIVE" > SHA256SUMS.txt )
@@ -133,6 +133,18 @@ else
     grep -qi "checksum mismatch" "$WORK/tamper.log" \
         && pass "tampered archive rejected on checksum mismatch" \
         || fail "install failed but not with a checksum error"
+fi
+
+# A release with no published checksums must not be installed silently: an
+# attacker who can swap the archive can also delete the checksum file.
+
+rm "$WORK/serve/$TAG/SHA256SUMS.txt"
+if HOME="$WORK/home" sh "$INSTALL_SH" --prefix "$WORK/nosums" >"$WORK/nosums.log" 2>&1; then
+    fail "an unverifiable archive was installed without --no-verify"
+else
+    grep -q "cannot be verified" "$WORK/nosums.log" \
+        && pass "missing SHA256SUMS.txt refused" \
+        || fail "install failed but not because the checksums were missing"
 fi
 
 # ── Uninstall ───────────────────────────────────────────────────────────────

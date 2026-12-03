@@ -221,8 +221,8 @@ verify_checksum() {
         want=$(grep " $(basename "$archive")\$" "$sums" | awk '{print $1}')
         got=$(shasum -a 256 "$archive" | awk '{print $1}')
     else
-        warn "no sha256 tool found; skipping verification"
-        return 0
+        die "no sha256 tool (sha256sum or shasum) found, so the download cannot be verified.
+Install one, or pass --no-verify to install an unverified binary at your own risk."
     fi
 
     [ -n "$want" ] || die "no checksum published for $(basename "$archive") — refusing to install"
@@ -261,7 +261,8 @@ download_and_install() {
         if fetch "$base/SHA256SUMS.txt" "$tmp/SHA256SUMS.txt" 2>/dev/null; then
             verify_checksum "$tmp/$archive" "$tmp/SHA256SUMS.txt"
         else
-            warn "SHA256SUMS.txt not published for $tag; cannot verify"
+            die "SHA256SUMS.txt is not published for $tag, so the download cannot be verified.
+Pass --no-verify to install it anyway at your own risk."
         fi
     fi
 
