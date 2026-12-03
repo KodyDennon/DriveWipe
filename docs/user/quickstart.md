@@ -52,10 +52,11 @@ sudo drivewipe
 Navigate with arrow keys, Enter to select, Esc to go back. The main menu provides access to all features:
 - Secure Wipe
 - Drive Health
-- Drive Clone
-- Partition Manager
 - Forensic Analysis
 - Settings
+
+Builds with the optional `drive-tools` feature also show Drive Clone and
+Partition Manager.
 
 On Linux the live-environment screens (HPA/DCO Manager, ATA Security, Kernel
 Module Status, Live Dashboard) are also available.
@@ -64,6 +65,7 @@ Module Status, Live Dashboard) are also available.
 - `Ctrl-L` — Toggle keyboard lock (prevents accidental input)
 - `?` — Help screen
 - `q` — Quit (from main menu)
+- `1`-`9`, `0` — Open the menu entry with that number
 
 ## GUI
 
@@ -91,16 +93,27 @@ sudo drivewipe queue add --device /dev/sdb --method zero
 sudo drivewipe queue start --parallel 2
 ```
 
+### Check a report
+
+Every report is signed. Check one, and that it was signed by your key:
+
+```bash
+drivewipe signing-key        # on the machine that wipes: prints its key ID
+drivewipe verify-report --input report.json --trusted-key <key ID>
+```
+
 ### Pre-wipe health check then wipe
 
 ```bash
-sudo drivewipe health /dev/sda
+sudo drivewipe health --device /dev/sda
 sudo drivewipe wipe --device /dev/sda --method drivewipe-secure-hdd
 ```
 
 ### Clone a drive before wiping
 
+Needs a build with `--features drive-tools`:
+
 ```bash
-sudo drivewipe clone /dev/sda /dev/sdb --mode block
+sudo drivewipe clone --source /dev/sda --target /dev/sdb --mode block
 sudo drivewipe wipe --device /dev/sda --method zero
 ```

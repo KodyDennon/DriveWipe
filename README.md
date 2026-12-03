@@ -1,8 +1,8 @@
 # DriveWipe
 
-**Cross-platform secure data sanitization and drive management tool** — NIST SP 800-88 Rev. 2 / IEEE 2883:2022 compliant.
+**Cross-platform secure data sanitization and drive management tool** — NIST SP 800-88 Rev. 2 / IEEE 2883:2022 Clear and Purge techniques, verified after every wipe, with the level actually reached stated on every certificate.
 
-DriveWipe provides military/corporate-grade drive wiping with software overwrite for HDDs, firmware-level commands for SSDs, and cryptographic erasure for self-encrypting drives. Beyond sanitization, it includes drive health monitoring, forensic analysis, drive cloning, partition management, and a bootable live environment for data sanitization labs — all in a single tool with CLI, TUI, and GUI interfaces.
+DriveWipe provides military/corporate-grade drive wiping with software overwrite for HDDs, firmware-level commands for SSDs, and cryptographic erasure for self-encrypting drives. Every wipe ends in a signed report that anyone can check for tampering. Alongside sanitization it includes drive health monitoring, forensic analysis, and a bootable live environment for data sanitization labs — all in a single tool with CLI, TUI, and GUI interfaces.
 
 ---
 
@@ -20,12 +20,17 @@ DriveWipe provides military/corporate-grade drive wiping with software overwrite
 ## Features
 
 ### Secure Data Sanitization
-- **15 software wipe methods** — Zero/One/Random fill, NIST SP 800-88 Clear & Purge, DoD 5220.22-M (3 & 7 pass), AFSSI-5020, AR 380-19, NAVSO P-5239-26, Gutmann (35 pass), HMG IS5 Baseline & Enhanced, RCMP TSSIT OPS-II, VSITR, plus custom user-defined methods
+- **14 software wipe methods** — Zero/One/Random fill, NIST SP 800-88 Clear, DoD 5220.22-M (3 & 7 pass), AFSSI-5020, AR 380-19, NAVSO P-5239-26, Gutmann (35 pass), HMG IS5 Baseline & Enhanced, RCMP TSSIT OPS-II, VSITR, plus custom user-defined methods
 - **8 firmware wipe methods** — ATA Secure Erase (normal & enhanced), NVMe Format/Sanitize (5 modes), TCG Opal crypto erase
+- **NIST SP 800-88 Purge** — picks the strongest device sanitize the drive supports (NVMe Sanitize, cryptographic erase, Opal revert, ATA Secure Erase on hard disks) and refuses drives that can only reach Clear, rather than passing an overwrite off as Purge
 - **4 DriveWipe Secure methods** — Intelligent multi-phase sanitization tailored for HDD, SATA SSD, NVMe, and USB drives
+- **Every firmware erase is verified** — before the drive's own sanitize runs, DriveWipe writes unique marker blocks across the surface (first, last and 1,024 between) and reads them back afterwards; a single surviving marker fails the wipe. This is IEEE 2883-style representative sampling, and it works for cryptographic erase too
 - **Full read-back verification** — byte-for-byte across the whole surface for every pattern type, including random passes, which are reproduced from their AES-256-CTR seed rather than sampled. Optional per-pass verification via `--verify-each-pass`. Methods whose standard mandates verification always run it.
-- **Resume capability** — auto-save state every 10 seconds, resume after interruption
+- **Resume capability** — auto-save state every 10 seconds, resume after interruption. A session resumes only on the same drive (serial, model and capacity must all match), and random passes resume byte-identically
 - **Multi-drive parallel wipe** with live queue (add drives during active wipe)
+- **Refuses before it writes** — a firmware method the drive or platform cannot run is refused before any marker or hidden-area write, so a refused wipe leaves the drive untouched
+- **Signed reports** — every JSON report is signed with Ed25519; `drivewipe verify-report` detects any edit and, with `--trusted-key`, any report not signed by your organisation's key. PDF certificates name the key that signed the report. The format is open, so other tools can verify reports too ([Signed Reports](docs/user/signed-reports.md))
+- **PSID revert** — factory-reset a self-encrypting drive whose owner password is unknown, using the PSID printed on its label (Linux and the live image)
 
 ### Live Environment
 - **Bootable USB/ISO** — Alpine Linux-based live image (~200 MB) boots directly into DriveWipe TUI
@@ -41,14 +46,17 @@ DriveWipe provides military/corporate-grade drive wiping with software overwrite
 - **Sequential read/write benchmarks** — performance baseline measurements
 - **Temperature monitoring** — real-time temperature tracking during operations
 
-### Drive Cloning
+### Drive Tools (optional build feature)
+Cloning and partition editing are not in the release builds; DriveWipe ships as an erasure tool. Build them in with `--features drive-tools` (see [Drive Cloning](docs/user/cloning.md)).
+
+#### Drive Cloning
 - **Block-level cloning** — sector-by-sector copy between drives
 - **Partition-aware cloning** — resize partitions to fit target drive
 - **Image I/O** — create and restore compressed, encrypted drive images
-- **Compression** — flate2 and zstd support for image files
-- **Encryption** — AES-256 encryption for image files
+- **Compression** — zstd for image files
+- **Encryption** — AES-256-CTR with an Argon2id-derived key, password asked for at the terminal
 
-### Partition Management
+#### Partition Management
 - **GPT and MBR support** — full parsing and writing with CRC validation
 - **Create, delete, resize, move** partitions with data preservation
 - **Filesystem detection** — NTFS, ext4, FAT32, exFAT, XFS, Btrfs
@@ -175,6 +183,15 @@ sudo drivewipe verify --device /dev/sda --pattern zero
 # Generate PDF report from JSON
 drivewipe report --input session.report.json --format pdf --output certificate.pdf
 
+# Check a report's signature (and that your organisation's key signed it)
+drivewipe verify-report --input session.report.json --trusted-key 1a2b3c4d5e6f7a8b
+
+# Show the key this installation signs reports with
+drivewipe signing-key
+
+# Factory-reset a self-encrypting drive with the PSID from its label
+sudo drivewipe psid-revert --device /dev/nvme0n1
+
 # Resume interrupted sessions
 sudo drivewipe resume --list
 sudo drivewipe resume --auto
@@ -185,19 +202,17 @@ sudo drivewipe queue add --device /dev/sdb --method zero
 sudo drivewipe queue start --parallel 2
 
 # Drive health check
-sudo drivewipe health /dev/sda
+sudo drivewipe health --device /dev/sda
 
 # Drive profile lookup
-sudo drivewipe profile /dev/sda
-
-# Clone a drive
-sudo drivewipe clone /dev/sda /dev/sdb --mode block
-
-# Partition management
-sudo drivewipe partition list /dev/sda
+sudo drivewipe profile --device /dev/sda
 
 # Forensic analysis
-sudo drivewipe forensic scan /dev/sda
+sudo drivewipe forensic scan --device /dev/sda
+
+# Clone a drive, and list partitions (builds with --features drive-tools only)
+sudo drivewipe clone --source /dev/sda --target /dev/sdb --mode block
+sudo drivewipe partition list --device /dev/sda
 
 # Launch the terminal UI (also what a bare `sudo drivewipe` does)
 sudo drivewipe --tui
@@ -222,7 +237,6 @@ sudo drivewipe --gui
 | `hmg-enhanced` | HMG IS5 Enhanced | 3 | Software |
 | `rcmp` | RCMP TSSIT OPS-II | 7 | Software |
 | `nist-800-88-clear` | NIST SP 800-88 Clear | 1 | Software |
-| `nist-800-88-purge` | NIST SP 800-88 Purge (overwrite) | 3 | Software |
 | `afssi-5020` | AFSSI-5020 (U.S. Air Force) | 3 | Software |
 | `ar-380-19` | AR 380-19 (U.S. Army) | 3 | Software |
 | `navso-p-5239-26` | NAVSO P-5239-26 (U.S. Navy) | 3 | Software |
@@ -239,15 +253,28 @@ sudo drivewipe --gui
 | `drivewipe-secure-sata-ssd` | DriveWipe Secure (SATA SSD) | 4 | Hybrid |
 | `drivewipe-secure-nvme` | DriveWipe Secure (NVMe) | 4 | Hybrid |
 | `drivewipe-secure-usb` | DriveWipe Secure (USB) | 4 | Hybrid |
+| `nist-800-88-purge` | NIST SP 800-88 Purge (best device sanitize available) | firmware | Firmware |
 
 ### DriveWipe Secure Methods
 
 The DriveWipe Secure methods combine software overwrite with firmware commands for maximum assurance:
 
 - **HDD**: Multi-pass pattern writes followed by full verification
-- **SATA SSD**: Overwrite + TRIM + overwrite + ATA Secure Erase (if available) + verify
-- **NVMe**: Overwrite + deallocate + NVMe Format/Sanitize (if available) + overwrite + verify
-- **USB**: Multi-pass overwrite + verify (limited by USB controller capabilities)
+- **SATA SSD**: ATA Secure Erase (if available) + 4-pass overwrite + TRIM + verify
+- **NVMe**: NVMe Sanitize or Format (if available) + 4-pass overwrite + deallocate + verify
+- **USB**: Multi-pass overwrite + TRIM where the bridge passes it through + verify (USB bridges block firmware commands)
+
+### Sanitization levels
+
+Every report and certificate states the NIST SP 800-88 level the wipe actually reached, how it was verified, and any notes or warnings that affected the result:
+
+| Level | Reached by |
+|---|---|
+| **Purge** | A verified device sanitize: NVMe Sanitize (block, crypto or overwrite), NVMe Format with cryptographic erase, TCG Opal revert, or ATA Secure Erase on a hard disk |
+| **Clear** | A verified overwrite of every addressable block, NVMe Format with user-data erase, or ATA Secure Erase on flash (whose implementations vary too much to credit as Purge) |
+| **None** | Verification failed or was skipped, or a hidden area (HPA/DCO) could not be removed, so some sectors were never written |
+
+A wipe that fails verification is reported as failed, never as a success.
 
 ---
 
@@ -276,7 +303,7 @@ DriveWipe/
 | Module | Purpose |
 |---|---|
 | `audit` | JSONL audit logging with date-based rotation |
-| `clone` | Block-level and partition-aware drive cloning |
+| `clone` | Block-level and partition-aware drive cloning (`drive-tools` feature) |
 | `config` | TOML configuration loading and management |
 | `crypto` | AES-256-CTR pattern generation |
 | `drive` | Drive enumeration and info gathering |
@@ -285,11 +312,11 @@ DriveWipe/
 | `io` | Platform-specific raw device I/O (`RawDeviceIo` trait) |
 | `keyboard_lock` | Input lock with configurable unlock sequence |
 | `notify` | Cross-platform desktop notifications |
-| `partition` | GPT/MBR parsing, partition CRUD operations |
+| `partition` | GPT/MBR parsing; partition editing with the `drive-tools` feature |
 | `pattern` | Wipe pattern generation |
 | `profile` | Drive manufacturer profiles and matching |
 | `progress` | `ProgressEvent` channel-based progress system |
-| `report` | JSON and PDF report generation |
+| `report` | JSON and PDF reports, Ed25519 signing and verification |
 | `resume` | Crash-safe session state persistence |
 | `session` | `WipeSession` orchestrator |
 | `sleep_inhibit` | RAII system sleep prevention |
@@ -473,8 +500,17 @@ cargo test -p drivewipe-core --test integration_tests
 
 ## License
 
-Free for personal, hobby, and commercial use. Government, intelligence, forensics, and security organizations are expected to support or contribute to development. See [LICENSE.md](LICENSE.md) for full terms.
+DriveWipe is dual-licensed under either of
+
+- [Apache License, Version 2.0](LICENSE-APACHE)
+- [MIT License](LICENSE-MIT)
+
+at your option. Free for every use, personal, commercial and government alike.
+
+The optional Linux kernel module in [`kernel/drivewipe`](kernel/drivewipe) is licensed GPL-2.0, as the Linux kernel requires of modules that use its GPL-only interfaces.
+
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in DriveWipe, as defined in the Apache-2.0 license, shall be dual-licensed as above, without any additional terms or conditions.
 
 ## Contributing
 
-Contributions welcome! See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for guidelines.
+Contributions welcome! See [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) for guidelines, the [roadmap](docs/ROADMAP.md) for what comes next, and the [hardware test matrix](docs/dev/hardware-test-matrix.md) if you have drives to test on.

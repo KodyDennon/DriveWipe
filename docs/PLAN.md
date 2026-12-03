@@ -34,7 +34,7 @@ The tool provides three interfaces: a CLI for scripting/config, a TUI for advanc
 ```
 DriveWipe/
   Cargo.toml                    # workspace root
-  LICENSE.md
+  LICENSE-MIT, LICENSE-APACHE
   README.md
   rustfmt.toml
   .github/workflows/ci.yml

@@ -123,4 +123,4 @@ This tool performs **irreversible data destruction**. When contributing:
 
 ## License
 
-By contributing, you agree that your contributions will be distributed under the project's license (see LICENSE.md).
+Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion in DriveWipe, as defined in the Apache-2.0 license, shall be dual-licensed under the MIT and Apache-2.0 licenses (see [LICENSE-MIT](../LICENSE-MIT) and [LICENSE-APACHE](../LICENSE-APACHE)), without any additional terms or conditions. Contributions to `kernel/drivewipe` are GPL-2.0, like the rest of that module.

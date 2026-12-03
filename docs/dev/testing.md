@@ -80,3 +80,9 @@ fn test_file_output() {
 ## CI
 
 Tests run on every PR via GitHub Actions across Linux, macOS, and Windows.
+
+## Hardware tests
+
+Firmware erase paths are proven against simulated controllers in the unit suite.
+What still needs real drives, and how to run and record those tests, is in
+[hardware-test-matrix.md](hardware-test-matrix.md).

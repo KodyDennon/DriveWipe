@@ -1,89 +1,87 @@
 # Drive Cloning
 
-DriveWipe supports three cloning modes: block-level, partition-aware, and image I/O.
+Cloning is part of DriveWipe's optional **drive tools**, which are not in the
+release builds: DriveWipe ships as an erasure tool. Build them in with the
+`drive-tools` feature:
+
+```bash
+cargo build --release --package drivewipe-cli --features drive-tools
+```
+
+That adds the `clone` and `partition` commands, and the Drive Clone and
+Partition Manager screens in the terminal and desktop interfaces.
+
+DriveWipe clones in three modes: block-level, partition-aware, and image.
 
 ## Block-Level Clone
 
-Copies every sector from source to target. Target must be >= source size.
+Copies every sector from source to target.
 
 ```bash
-sudo drivewipe clone /dev/sda /dev/sdb --mode block
+sudo drivewipe clone -s /dev/sda -t /dev/sdb --mode block
 ```
 
-Features:
-- Sector-by-sector copy with BLAKE3 hash verification
-- Asymmetric size handling (copies up to the smaller capacity)
-- Live progress with throughput display
-- Optional bandwidth throttling
+- Sector-by-sector copy, verified afterwards with BLAKE3
+- Copies up to the smaller of the two capacities
+- Live progress with throughput
 
 ## Partition-Aware Clone
 
-Reads the source partition table and copies each partition individually, skipping unallocated space.
+Reads the source partition table and copies each partition, skipping
+unallocated space.
 
 ```bash
-sudo drivewipe clone /dev/sda /dev/sdb --mode partition
+sudo drivewipe clone -s /dev/sda -t /dev/sdb --mode partition
 ```
 
-Features:
-- Copies partition table header (GPT or MBR) first
-- Copies each partition's data range individually
-- Skips unallocated space between partitions for faster cloning
-- Warns and skips partitions that exceed target capacity
-- Falls back to block clone if partition table parsing fails
-- Supports GPT and MBR partition tables
+- Copies the partition table (GPT or MBR) first, then each partition's data
+- Skips unallocated space between partitions
+- Warns about and skips partitions that do not fit on the target
+- Falls back to a block clone if the partition table cannot be parsed
 
-## Image Operations
+## Images
 
-### Create a drive image
+`--mode image` writes an image file when the target is a `.dwc` path or does
+not exist yet, and restores an image when the target is an existing device.
 
 ```bash
-sudo drivewipe clone /dev/sda backup.dwc --compress zstd
+# Create an image, compressed with zstd
+sudo drivewipe clone -s /dev/sda -t backup.dwc --mode image --compress
+
+# Create an encrypted image (you are asked for the password twice)
+sudo drivewipe clone -s /dev/sda -t backup.dwc --mode image --compress --encrypt
+
+# Restore an image onto a drive (pass --encrypt to be asked for its password)
+sudo drivewipe clone -s backup.dwc -t /dev/sdb --mode image --encrypt
 ```
 
-### Create an encrypted image
+The password is asked for at the terminal rather than taken as an argument, so
+it stays out of shell history and the process list. Asking for encryption
+without a password is an error; DriveWipe never falls back to a plaintext image.
 
-```bash
-sudo drivewipe clone /dev/sda backup.dwc --compress zstd --encrypt --password "passphrase"
-```
-
-Encrypted images use AES-256-CTR with a SHA-256 iterated key derivation. A random salt and nonce are stored in the image header. Each chunk uses an incrementing nonce for unique IVs.
-
-### Restore from image
-
-```bash
-sudo drivewipe clone backup.dwc /dev/sdb
-```
-
-For encrypted images, provide the password:
-
-```bash
-sudo drivewipe clone backup.dwc /dev/sdb --password "passphrase"
-```
-
-## Bandwidth Throttling
-
-Limit clone I/O rate to prevent saturation on shared systems:
-
-```bash
-sudo drivewipe clone /dev/sda /dev/sdb --bandwidth-limit 100000000  # 100 MB/s
-```
-
-Applies to all clone modes (block, partition, image).
+Encrypted images use AES-256-CTR with a key derived from the password by
+Argon2id (64 MiB, 3 passes). A random salt and nonce are stored in the image
+header. The encryption is not authenticated: it keeps the contents private, but
+does not detect an image that was altered.
 
 ## Image Format
 
-DriveWipe images (`.dwc`) use a structured binary format:
+DriveWipe images (`.dwc`) are:
+
 - **Magic bytes**: `DWCLONE\x01` (8 bytes)
-- **Header**: JSON-encoded metadata (source model/serial/capacity, chunk count, compression mode, encryption salt/nonce)
-- **Data chunks**: length-prefixed, optionally compressed (Gzip/Zstd) and encrypted (AES-256-CTR)
+- **Header**: JSON metadata (source model, serial and capacity, chunk count,
+  compression, encryption salt and nonce)
+- **Data chunks**: length-prefixed, optionally compressed (zstd) and encrypted
 
 ## Safety
 
-- DriveWipe refuses to clone to/from the boot drive
-- Source and target cannot be the same drive
-- Existing data on the target drive will be destroyed
+- DriveWipe refuses to write to the drive the running system booted from
+- Source and target cannot be the same
+- Everything on the target drive is overwritten
 - A confirmation prompt is shown before writing begins
 
-## TUI / GUI
+## Terminal and Desktop Interfaces
 
-Both the TUI and GUI provide a Clone interface accessible from the main menu. Select source and target drives from the drive list, choose a mode, and start the operation. The GUI shows a live progress bar with throughput during cloning.
+With the drive tools built in, both interfaces have a Drive Clone screen on the
+main menu: pick the source and target from the drive list, choose a mode, and
+start. The desktop interface clones block-level only.
