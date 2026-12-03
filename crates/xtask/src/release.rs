@@ -258,9 +258,10 @@ fn build_and_package(tag: &str, platform: &Platform) -> Result<BuildResult> {
         let _ = fs::copy("install.sh", dist_dir.join("install.sh"));
     }
 
-    // Copy docs
-    if Path::new("LICENSE.md").exists() {
-        let _ = fs::copy("LICENSE.md", dist_dir.join("LICENSE.md"));
+    // Both licence texts must travel with every binary.
+    for license in ["LICENSE-MIT", "LICENSE-APACHE"] {
+        fs::copy(license, dist_dir.join(license))
+            .with_context(|| format!("{license} is missing from the repository root"))?;
     }
     if Path::new("README.md").exists() {
         let _ = fs::copy("README.md", dist_dir.join("README.md"));

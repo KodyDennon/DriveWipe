@@ -136,7 +136,7 @@ build_and_package() {
 
     cp "target/${TARGET}/release/drivewipe${SUFFIX}" "$DIST_DIR/"    || die "CLI binary not found at target/${TARGET}/release/drivewipe${SUFFIX}"
     cp install.sh "$DIST_DIR/" 2>/dev/null || true
-    [ -f LICENSE.md ] && cp LICENSE.md "$DIST_DIR/"
+    cp LICENSE-MIT LICENSE-APACHE "$DIST_DIR/" || die "license files missing"
     cp README.md "$DIST_DIR/"
 
     echo "Packaging: ${ARCHIVE_NAME}.${ARCHIVE}"
