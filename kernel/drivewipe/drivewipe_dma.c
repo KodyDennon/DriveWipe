@@ -28,6 +28,7 @@
 #include <linux/fs.h>
 #include <linux/uaccess.h>
 #include <linux/slab.h>
+#include <linux/vmalloc.h>
 #include <linux/blkdev.h>
 #include <linux/bio.h>
 #include <linux/version.h>

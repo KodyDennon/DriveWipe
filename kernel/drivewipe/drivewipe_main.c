@@ -22,7 +22,7 @@
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("DriveWipe Contributors");
-MODULE_DESCRIPTION("DriveWipe direct ATA/NVMe passthrough and hidden area management");
+MODULE_DESCRIPTION("DriveWipe direct ATA passthrough and hidden area management");
 MODULE_VERSION("1.0.0");
 
 /* ── Device file open ──────────────────────────────────────────────────────── */
@@ -48,6 +48,22 @@ struct file *dw_open_bdev(const char *path)
 		pr_err("drivewipe: failed to open %s: %ld\n", path, PTR_ERR(f));
 		return f;
 	}
+
+	return f;
+}
+
+/*
+ * Read-only open for queries (IDENTIFY, HPA/DCO detection). Not exclusive,
+ * so it also works while the device is mounted or opened by userspace.
+ */
+struct file *dw_open_bdev_ro(const char *path)
+{
+	struct file *f;
+
+	f = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		pr_err("drivewipe: failed to open %s read-only: %ld\n",
+		       path, PTR_ERR(f));
 
 	return f;
 }
@@ -96,7 +112,8 @@ static long dw_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			.version_major = DW_VERSION_MAJOR,
 			.version_minor = DW_VERSION_MINOR,
 			.version_patch = DW_VERSION_PATCH,
-			.capabilities  = DW_CAP_ATA | DW_CAP_NVME |
+			/* DW_CAP_NVME is not set: see drivewipe_nvme.c. */
+			.capabilities  = DW_CAP_ATA |
 					 DW_CAP_HPA | DW_CAP_DCO |
 					 DW_CAP_DMA | DW_CAP_ATA_SECURITY,
 		};
