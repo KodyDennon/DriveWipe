@@ -135,7 +135,7 @@ jobs:
           mkdir -p dist
 
           cp target/${{ matrix.target }}/release/drivewipe${{ matrix.suffix }} dist/
-          cp LICENSE.md dist/
+          cp LICENSE-MIT LICENSE-APACHE dist/
           cp README.md dist/
           cp install.sh dist/ 2>/dev/null || true
 
@@ -261,6 +261,12 @@ jobs:
     name: Create Release
     needs: [build, build-live]
     runs-on: ubuntu-latest
+    # Signing the build provenance needs an OIDC token and permission to
+    # store the attestation; nothing else in the workflow gets these.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v6
 
@@ -282,6 +288,14 @@ jobs:
           echo "Checksummed $(wc -l < SHA256SUMS.txt) artifact(s):"
           cat SHA256SUMS.txt
 
+      # A signed SLSA provenance statement for every published file, so anyone
+      # can check that a download was built by this workflow from this commit:
+      # `gh attestation verify <file> --repo KodyDennon/DriveWipe`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: artifacts/*
+
       - name: Extract version from tag
         id: version
         run: echo "version=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
@@ -296,7 +310,7 @@ jobs:
           body: |
             # 🚀 DriveWipe ${{ steps.version.outputs.version }}
 
-            DriveWipe is a professional-grade storage sanitization and drive management suite. This release provides a full version of the toolkit, including Desktop apps, TUI, and the Live ISO environment.
+            DriveWipe erases drives to NIST SP 800-88 / IEEE 2883 Clear and Purge, verifies the result, and writes a signed report of every wipe. One binary carries the command line, terminal and desktop interfaces; the Live ISO boots straight into it.
 
             ---
 
@@ -335,6 +349,11 @@ jobs:
             Check the authenticity of your downloads using `SHA256SUMS.txt`:
             ```bash
             sha256sum -c SHA256SUMS.txt
+            ```
+            Every file also carries a signed build-provenance attestation, which proves
+            it was built by this repository's release workflow:
+            ```bash
+            gh attestation verify DriveWipe-${{ steps.version.outputs.version }}-Linux-x64.tar.gz --repo KodyDennon/DriveWipe
             ```
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

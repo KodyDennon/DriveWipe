@@ -134,10 +134,17 @@ done
 if [ "$ALL" = "1" ]; then
     echo
     info "firmware methods refuse unsupported media cleanly"
+    image_hash() { dd if="$LOOP" bs=1M count="$SIZE_MB" status=none | sha256sum | cut -d' ' -f1; }
     while read -r fw; do
         [ -z "$fw" ] && continue
+        untouched="$(image_hash)"
         out="$("$BINARY" wipe --device "$LOOP" --method "$fw" \
             --force --yes-i-know-what-im-doing 2>&1 || true)"
+        # A refusal must come before anything is written: no marker blocks,
+        # no hidden-area changes.
+        if [ "$(image_hash)" != "$untouched" ]; then
+            fail "$fw changed the device even though it refused"
+        fi
         if printf '%s' "$out" | grep -qiE "panic|RUST_BACKTRACE"; then
             fail "$fw panicked"
             printf '%s\n' "$out" | sed 's/^/        /' | head -6
@@ -152,6 +159,57 @@ for m in json.load(sys.stdin):
     if m['firmware']:
         print(m['id'])
 ")
+fi
+
+# ── Signed reports ──────────────────────────────────────────────────────────
+# A real wipe's report must verify against the key that signed it, and an edit
+# to it must not.
+echo
+info "wipe reports are signed and tamper-evident"
+python3 -c "import secrets; print(secrets.token_hex(32))" > "$WORK/signing.key"
+export DRIVEWIPE_SIGNING_KEY="$WORK/signing.key"
+key_id="$("$BINARY" signing-key | awk '/^Key ID:/ {print $3}')"
+"$BINARY" wipe --device "$LOOP" --method zero --force --yes-i-know-what-im-doing \
+    > "$WORK/signed.log" 2>&1 || true
+report="$(sed -n 's/.*JSON report saved to //p' "$WORK/signed.log" | tail -1)"
+if [ -z "$key_id" ] || [ ! -f "$report" ]; then
+    fail "no signing key ID ($key_id) or no report ($report)"
+else
+    if "$BINARY" verify-report --input "$report" --trusted-key "$key_id" >/dev/null 2>&1; then
+        pass "the report verifies against the signing key"
+    else
+        fail "a freshly written report did not verify"
+    fi
+    sed 's/"outcome": "success"/"outcome": "failed"/' "$report" > "$WORK/edited.json"
+    if cmp -s "$report" "$WORK/edited.json"; then
+        fail "the report has no outcome field to edit"
+    elif "$BINARY" verify-report --input "$WORK/edited.json" >/dev/null 2>&1; then
+        fail "an edited report still verified"
+    else
+        pass "an edited report fails verification"
+    fi
+    if "$BINARY" verify-report --input "$report" --trusted-key 0000000000000000 >/dev/null 2>&1; then
+        fail "a report verified against a key that did not sign it"
+    else
+        pass "a report signed by another key is rejected"
+    fi
+fi
+unset DRIVEWIPE_SIGNING_KEY
+
+# ── PSID revert on a drive that is not self-encrypting ───────────────────────
+echo
+info "psid-revert refuses a device that is not an Opal drive"
+untouched="$(dd if="$LOOP" bs=1M count="$SIZE_MB" status=none | sha256sum | cut -d' ' -f1)"
+if "$BINARY" psid-revert --device "$LOOP" --psid ABCDEFGHIJKLMNOPQRSTUVWXYZ012345 \
+    --force --yes-i-know-what-im-doing > "$WORK/psid.log" 2>&1; then
+    fail "psid-revert claimed success on a loop device"
+elif [ "$(dd if="$LOOP" bs=1M count="$SIZE_MB" status=none | sha256sum | cut -d' ' -f1)" != "$untouched" ]; then
+    fail "psid-revert changed the device"
+elif grep -q "Opal" "$WORK/psid.log"; then
+    pass "psid-revert refused and left the device untouched"
+else
+    fail "psid-revert failed without explaining why:"
+    sed 's/^/        /' "$WORK/psid.log" | head -4
 fi
 
 # ── Corruption detection ────────────────────────────────────────────────────
