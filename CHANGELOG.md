@@ -7,13 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.0.5] - 2026-08-01
+## [3.0.0] - 2026-12-02
+
+This release fixes firmware erase paths that reported success when nothing was erased, makes every result state the NIST SP 800-88 level it verifiably reached, and signs every report so it can be checked for tampering.
+
+### Corrections to earlier release notes
+- **2.0.2 listed `nist-800-88-purge` as a Purge method.** It was a three-pass host overwrite, which NIST SP 800-88 and IEEE 2883 credit only as Clear on every media type. That method has been removed; the `nist-800-88-purge` ID now runs a real device sanitize (see below).
+- **2.0.2 said the DriveWipe Secure SSD and NVMe methods "now do what they describe".** The controller sanitize step they ran could not succeed on most drives (ATA skipped SECURITY ERASE PREPARE), and on Linux a rejected NVMe command was counted as a success, so the step could appear to work without erasing anything.
+- **1.1.0 listed TCG Opal crypto erase as supported on Linux.** The ioctl numbers and structure layout did not match the kernel's `sed-opal` interface, so the kernel rejected every call and the method could never run.
+- **2.0.2 said `cargo audit` was clean.** Four zstd advisories have been published since; they are fixed below.
+- **1.3.0 described clone image encryption as complete.** `drivewipe clone --encrypt` never asked for a password, and without one the image was written unencrypted; see Fixed. The same notes said the key came from iterated SHA-256; it is derived with Argon2id.
 
 ### Added
+- **Signed reports.** Every JSON report is signed with Ed25519 (report format 1.2). `drivewipe verify-report` checks a report and fails on any edit, and `--trusted-key` makes it also fail on a report signed by any key but yours. Each installation creates its own key on first use; `DRIVEWIPE_SIGNING_KEY` points every machine at a shared organisation key, and `drivewipe signing-key` prints the key ID to hand to whoever checks your reports. PDF certificates show the signing key and how to check the signed JSON, and `drivewipe report --format pdf` refuses to print a certificate from a report that fails verification. The signature covers canonical JSON (sorted keys, no whitespace), so other tools can verify reports independently, and a report from a later version with fields this one does not know still verifies; the format is documented in [Signed Reports](docs/user/signed-reports.md). Unsigned reports from earlier versions still load.
+- **Firmware methods refuse before writing anything.** A firmware method the drive, controller or platform cannot run is now refused before the marker blocks are written and before any hidden area is removed, so a refused wipe leaves the drive exactly as it was. Each refusal says why: the transport, a frozen or locked drive, a missing controller capability, or the Windows driver rule that blocks it. The NIST Purge method skips candidates that fail this check and explains each one if none can run.
+- **`drivewipe psid-revert`** factory-resets a self-encrypting (Opal) drive whose owner password is unknown, using the PSID printed on its label. It refuses the boot drive and drives that are not Opal, and asks for confirmation. Linux and the live image only, as before.
+- **Signed build provenance for releases.** Every published file carries a GitHub build-provenance attestation, checkable with `gh attestation verify <file> --repo KodyDennon/DriveWipe`.
+- **NVMe firmware erases are tested in CI against an emulated controller.** QEMU's NVMe device runs through the real kernel driver and admin ioctl: Format must erase, keep the namespace's sector size and verify, and the commands QEMU lacks must be refused with the drive untouched.
+- **The kernel module is built in CI** with warnings as errors.
+- The loop-device test now checks that a real wipe's report verifies, that an edited copy and another key's signature are rejected, and that `psid-revert` refuses a drive that is not self-encrypting without touching it.
+- **Verification for every firmware erase.** Before a drive's own sanitize runs, DriveWipe writes unique marker blocks to the first block, the last block and 1,024 blocks between, confirms they landed, and reads them back afterwards. One surviving marker fails the wipe. Firmware erases were previously reported as successful with verification "not performed", which NIST SP 800-88 and IEEE 2883 do not allow for Purge.
+- **Sanitization level on every result.** Reports and certificates now record the level reached (Purge, Clear or None), the media type, how the wipe was verified, the DriveWipe version, and notes explaining each decision. A wipe that was not verified, or that left a hidden area in place, is recorded as reaching no level. The report format version is now 1.1; older reports still load.
+- **`nist-800-88-purge` is now a device sanitize.** It picks the strongest Purge-capable command the drive supports (NVMe Sanitize, NVMe cryptographic Format, TCG Opal revert, or ATA Secure Erase on a hard disk) and refuses, with an explanation, a drive that can only reach Clear.
+- **macOS runs the same NVMe engine as Linux and Windows.** Admin commands go through `nvme admin-passthru`, so macOS gets the same capability checks, status decoding and sanitize monitoring instead of a bare `nvme format` call.
+- The installer test now proves that a release with no `SHA256SUMS.txt` is refused.
 - **`drivewipe methods`** lists every registered method with its pass count, type and whether its standard mandates verification, in table, JSON or plain-id form. There was previously no way to discover the available method IDs from the tool itself. It needs no privileges.
 
+### Fixed
+- **Linux: a rejected NVMe Format or Sanitize was reported as a success.** The kernel returns the NVMe status as a positive value and only negative values were treated as errors. All three platforms now decode the status and explain common rejections (unsupported action, sanitize in progress, write protected).
+- **NVMe Sanitize completion was misread.** A failed status read, a sanitize that never started, and the "completed without deallocation" state were all handled wrongly, and on Windows the wait ended after the first successful status read, about one second into a sanitize that takes minutes or hours. Progress now comes from the Sanitize Status log on every platform, and a sanitize that never starts or ends in failure is an error.
+- **NVMe Format always used LBA format 0,** which could reformat a 4K-sector drive to 512-byte sectors. It now keeps the namespace's current format, and checks the controller supports the requested erase before issuing it.
+- **ATA Secure Erase could fail and leave the drive locked.** SECURITY ERASE PREPARE was never sent, so ACS-compliant drives aborted the erase, and the temporary password was left set, locking the drive at its next power cycle. The command sequence now follows ACS-3, the password is always removed on failure, the error names the exact `hdparm` command to recover a drive, and an erase that leaves the password set is not trusted. The erase timeout now scales with capacity and the drive's own estimate (two-minute units, previously read as minutes) instead of a fixed 12 hours that a large hard disk can exceed.
+- **TCG Opal crypto erase never ran** because of wrong ioctl numbers and structure layouts; both are now checked against the kernel headers at compile time, and drive discovery reports which drives really are Opal self-encrypting drives.
+- **A wipe could silently resume another drive's saved session** when two drives shared a blank or generic serial, as many USB adapters report, leaving part of the new drive unwritten. Sessions now resume only on a drive whose serial, model and capacity all match, never on an empty serial, and only after confirmation. The queue records each drive's identity when it is added and refuses to wipe a different drive at that path.
+- **A resumed random pass always failed verification,** because its seed was not saved. The seed is now part of the session state; an older session with no seed restarts that pass instead of resuming it.
+- **Windows offered firmware erases its own drivers block.** Since Windows 8, Microsoft's storage drivers pass ATA Security erase commands only under WinPE, and only with the user password `AutoATAWindowsString12345678901`; NVMe Format only under WinPE; and NVMe Sanitize only under WinPE before Windows 11 and Windows Server 2022. DriveWipe now detects WinPE and the Windows build, offers only what the driver will pass, and explains how to proceed (boot the live image or WinPE) when a blocked method is requested. The ATA temporary password is now Microsoft's string on every platform, so a single recovery command works whichever system started the erase.
+- **ATA security state was never read** on Linux or Windows, so ATA Secure Erase was offered or refused without knowing whether the drive supported it or was frozen.
+- **The GUI ignored the wipe result,** so hidden-area warnings and the outcome were not shown, and its auto-report setting never saved a report.
+- **The installer installed unverified binaries** when no SHA-256 tool was present or the release had no checksum file. Both now stop the install unless `--no-verify` is passed.
+- **The Linux kernel module's NVMe passthrough handed the NVMe driver a kernel address** where it expects a user one. It now reports the operation as unsupported (DriveWipe uses the kernel's own NVMe interface, which works), and the module builds against current kernels.
+- **`drivewipe clone --encrypt` wrote unencrypted images.** The command never asked for a password, and the image writer silently dropped encryption when none was given. It now asks for the password at the terminal (twice when creating an image), and asking for encryption without a password is an error that creates no file. Encrypted images could also not be restored from the command line; `--encrypt` now asks for the password there too.
+- **Cloning did not refuse the boot drive** as its documentation said. The command line now refuses to write to the drive the system booted from, and to a target that is the same as the source.
+- A crafted clone image whose nonce was not 16 bytes crashed the restore; it is now an error.
+- **Terminal UI menu keys `7` to `0` did nothing.** The menu showed number keys for the live-image entries and Quit that were never wired up. The menu, its keys and the help screen now come from one list.
+- The README's examples for `health`, `profile`, `forensic`, `clone` and `partition` used arguments those commands do not accept, and the cloning guide described flags that never existed.
+- Updated `zstd` to 0.13.6, clearing RUSTSEC-2026-0391, -0398, -0403 and -0410, and updated `tokio`, `rustix`, `async-executor`, `clipboard-win` and `pin-project-lite` past their unsound or yanked releases.
+
 ### Changed
-- All 27 methods are now exercised against a real block device in CI, not just the five that were checked by hand: the 19 software methods each wipe and verify a loop device, and the 8 firmware methods must refuse unsupported media cleanly rather than panicking or reporting a false success. `scripts/test-device.sh --all` enumerates them from the binary, so a newly added method is covered without editing the script.
+- **Cloning and partition editing are now an optional build feature, `drive-tools`, off by default.** DriveWipe ships as an erasure tool, and these write to drives for other purposes. Release builds no longer contain the `clone` and `partition` commands or their screens, nor the zstd, flate2, BLAKE3 and Argon2 code they need. Build with `--features drive-tools` to include them; CI builds and tests that configuration on every platform.
+- **Licence: DriveWipe is now dual-licensed under MIT or Apache-2.0,** at your option, replacing the custom licence. The optional Linux kernel module remains GPL-2.0, as the kernel requires.
+- The NVMe experience option is labelled "Controller sanitize + verified overwrite (report states Purge or Clear)" instead of "NIST SP 800-88 Purge", because its level depends on whether the drive's sanitize succeeds.
+- Hidden-area sweeps also run before ATA firmware erases, since ATA Secure Erase does not reach an HPA.
+- All 27 methods are now exercised against a real block device in CI, not just the five that were checked by hand: the 18 software methods each wipe and verify a loop device, and the 9 firmware methods must refuse unsupported media cleanly rather than panicking or reporting a false success. `scripts/test-device.sh --all` enumerates them from the binary, so a newly added method is covered without editing the script.
 - `drivewipe methods` and `drivewipe report` no longer print a privilege warning; neither touches a device.
 
 ## [2.0.4] - 2026-07-31
@@ -363,7 +408,11 @@ Initial release of DriveWipe.
 - **Test suite**: 130 tests covering types, config, errors, patterns, PRNG, aligned buffers, wipe sessions, verification, cancellation, method registry, and report serialization.
 - GitHub Actions CI (build, test, clippy, fmt, docs, security audit) across Linux, macOS, and Windows.
 
-[Unreleased]: https://github.com/KodyDennon/DriveWipe/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/KodyDennon/DriveWipe/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/KodyDennon/DriveWipe/compare/v2.0.4...v3.0.0
+[2.0.4]: https://github.com/KodyDennon/DriveWipe/compare/v2.0.3...v2.0.4
+[2.0.3]: https://github.com/KodyDennon/DriveWipe/compare/v2.0.2...v2.0.3
+[2.0.2]: https://github.com/KodyDennon/DriveWipe/compare/v1.3.0...v2.0.2
 [1.3.0]: https://github.com/KodyDennon/DriveWipe/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/KodyDennon/DriveWipe/compare/v1.1.13...v1.2.0
 [1.1.13]: https://github.com/KodyDennon/DriveWipe/compare/v1.1.12...v1.1.13
