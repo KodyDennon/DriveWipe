@@ -236,12 +236,11 @@ jobs:
             echo "::warning::No Live ISO was produced; the release will omit it from the notes."
           fi
 
-          # Package PXE boot files (check multiple possible output paths)
+          # PXE boot files: the same kernel and initramfs the ISO boots, which
+          # build-iso.sh writes to output/. Missing files fail the job rather
+          # than ship a PXE bundle that cannot boot.
           mkdir -p live-dist/pxe
-          cp output/vmlinuz live-dist/pxe/ 2>/dev/null || \
-          cp target/pxe-server/tftpboot/vmlinuz-lts live-dist/pxe/vmlinuz 2>/dev/null || true
-          cp output/initramfs.img live-dist/pxe/ 2>/dev/null || \
-          cp target/pxe-server/tftpboot/initramfs-lts live-dist/pxe/initramfs.img 2>/dev/null || true
+          cp output/vmlinuz output/initramfs.img live-dist/pxe/
           cp live/pxe/ipxe/*.ipxe live-dist/pxe/
           cp live/pxe/dnsmasq.conf live-dist/pxe/
           cp live/pxe/README.md live-dist/pxe/

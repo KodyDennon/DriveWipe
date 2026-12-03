@@ -12,6 +12,9 @@
 # running system.
 #
 # Usage: scripts/build-iso.sh <rootfs.tar> <output.iso> [version]
+#
+# With PXE_OUT set, the kernel and initramfs are also written there as vmlinuz
+# and initramfs.img, for network boot.
 
 set -euo pipefail
 
@@ -34,28 +37,29 @@ mkdir -p "$ROOT" "$ISO/boot/syslinux"
 echo "  -> unpacking rootfs"
 tar xf "$ROOTFS_TAR" -C "$ROOT"
 
-# The Docker stage stages everything under /drivewipe-live; flatten it if so.
-if [ -d "$ROOT/drivewipe-live" ]; then
-    mv "$ROOT/drivewipe-live" "$WORK/flat"
-    rm -rf "$ROOT"
-    mv "$WORK/flat" "$ROOT"
-fi
+# /init is a shell script, so a rootfs without a shell cannot boot. Catch that
+# here rather than as a kernel panic in the boot test.
+[ -e "$ROOT/bin/sh" ] || { echo "rootfs has no /bin/sh; it is not a full root filesystem" >&2; exit 1; }
+[ -x "$ROOT/usr/local/bin/drivewipe" ] || { echo "rootfs has no /usr/local/bin/drivewipe" >&2; exit 1; }
+rm -f "$ROOT/.dockerenv"
 
 # ── Kernel ──────────────────────────────────────────────────────────────────
 
-KERNEL="$(find "$ROOT" -name 'vmlinuz*' -type f | head -1)"
+KERNEL="$(find "$ROOT/boot" -name 'vmlinuz*' -type f | head -1)"
 [ -n "$KERNEL" ] || { echo "no kernel found in the rootfs" >&2; exit 1; }
 cp "$KERNEL" "$ISO/boot/vmlinuz"
 echo "  -> kernel: $(basename "$KERNEL") ($(du -h "$ISO/boot/vmlinuz" | cut -f1))"
 
+# The kernel is on the ISO and the distribution's own initramfs is never used
+# (the rootfs is the initramfs), so neither belongs in RAM.
+rm -rf "${ROOT:?}/boot"
+mkdir -p "$ROOT/boot"
+
 # Kernel modules must travel with the initramfs or the live system cannot see
 # SATA, NVMe or USB storage — which is every device it exists to wipe.
 MODVER="$(ls "$ROOT/lib/modules" 2>/dev/null | head -1 || true)"
-if [ -n "$MODVER" ]; then
-    echo "  -> kernel modules: $MODVER"
-else
-    echo "  !! no /lib/modules in rootfs; storage drivers may be unavailable" >&2
-fi
+[ -n "$MODVER" ] || { echo "no /lib/modules in the rootfs; SATA and NVMe drivers would be missing" >&2; exit 1; }
+echo "  -> kernel modules: $MODVER"
 
 # The whole image is held in RAM, so firmware for hardware this tool never
 # touches is a direct cost to the minimum machine it can run on. Alpine's
@@ -91,6 +95,9 @@ export HOME=/root
 mount -t proc     none /proc      2>/dev/null
 mount -t sysfs    none /sys       2>/dev/null
 mount -t devtmpfs none /dev       2>/dev/null || mount -t tmpfs none /dev
+# The kernel normally opened the console for init already (see the console.cpio
+# step below); reattach anyway, so init never runs with nowhere to print.
+exec </dev/console >/dev/console 2>&1
 mount -t tmpfs    none /tmp       2>/dev/null
 mount -t tmpfs    none /run       2>/dev/null
 mkdir -p /dev/pts && mount -t devpts none /dev/pts 2>/dev/null
@@ -103,7 +110,7 @@ echo "DriveWipe Live Environment" > /etc/drivewipe-live
 # tool boots to an empty drive list.
 if [ -d "/lib/modules/$(uname -r)" ]; then
     depmod -a 2>/dev/null
-    for m in sd_mod sr_mod ahci libahci ata_piix nvme nvme_core \
+    for m in drivewipe sd_mod sr_mod ahci libahci ata_piix nvme nvme_core \
              usb_storage uas xhci_pci ehci_pci virtio_blk virtio_scsi \
              megaraid_sas mpt3sas aacraid; do
         modprobe "$m" 2>/dev/null
@@ -145,15 +152,20 @@ if grep -q drivewipe.selftest /proc/cmdline 2>/dev/null; then
 fi
 
 
-if [ -x /usr/local/bin/drivewipe ]; then
+# The interactive path: the live start script loads the rest of the drivers,
+# unfreezes frozen SATA drives with a suspend/resume cycle (ATA Security and
+# SANITIZE refuse frozen drives), brings up the network and opens the TUI.
+if [ -x /etc/local.d/drivewipe.start ]; then
+    /etc/local.d/drivewipe.start
+elif [ -x /usr/local/bin/drivewipe ]; then
     /usr/local/bin/drivewipe --tui
-    echo
-    echo "DriveWipe exited. Dropping to a shell."
-    echo "  drivewipe --tui    restart the interface"
-    echo "  poweroff           shut down"
 else
     echo "ERROR: /usr/local/bin/drivewipe is missing from this image."
 fi
+echo
+echo "Dropping to a shell."
+echo "  drivewipe --tui    restart the interface"
+echo "  poweroff -f        shut down"
 
 exec /bin/sh
 INIT
@@ -171,7 +183,36 @@ fi
 
 ( cd "$ROOT" && find . -print0 | cpio --null -o --format=newc --quiet ) \
     | $COMPRESS > "$ISO/boot/initramfs.$EXT"
+
+# The kernel opens /dev/console for init before anything mounts devtmpfs, so
+# the node has to be in the archive itself. Without it init starts with no
+# console: the TUI then sees a 0x0 terminal and draws nothing. Creating the
+# node in $ROOT needs root, so it goes in a second, uncompressed archive
+# written by hand (cpio "newc" format); the kernel unpacks both in turn.
+newc_entry() { # name mode(octal) rdev-major rdev-minor
+    local name="$1" nsz=$(( ${#1} + 1 ))
+    printf '070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X' \
+        0 $((8#$2)) 0 0 1 0 0 0 0 "$3" "$4" "$nsz" 0
+    printf '%s\0' "$name"
+    head -c $(( (4 - (110 + nsz) % 4) % 4 )) /dev/zero
+}
+truncate -s %512 "$ISO/boot/initramfs.$EXT"
+{
+    newc_entry dev 040755 0 0
+    newc_entry dev/console 020600 5 1
+    newc_entry TRAILER!!! 0 0 0
+} > "$WORK/console.cpio"
+truncate -s %512 "$WORK/console.cpio"
+cat "$WORK/console.cpio" >> "$ISO/boot/initramfs.$EXT"
 echo "  -> initramfs: $(du -h "$ISO/boot/initramfs.$EXT" | cut -f1)"
+
+# PXE clients boot the same pair.
+if [ -n "${PXE_OUT:-}" ]; then
+    mkdir -p "$PXE_OUT"
+    cp "$ISO/boot/vmlinuz" "$PXE_OUT/vmlinuz"
+    cp "$ISO/boot/initramfs.$EXT" "$PXE_OUT/initramfs.img"
+    echo "  -> PXE kernel and initramfs: $PXE_OUT"
+fi
 
 # ── Bootloader ──────────────────────────────────────────────────────────────
 
@@ -205,8 +246,10 @@ LABEL drivewipe
     MENU LABEL DriveWipe (normal)
     LINUX /boot/vmlinuz
     INITRD /boot/initramfs.${EXT}
-    # Both consoles: wiping stations are often headless and driven over serial.
-    APPEND console=tty0 console=ttyS0,115200
+    # Kernel messages go to both consoles. The last console= becomes
+    # /dev/console, where the TUI runs, so the screen comes last here and
+    # serial last in the serial entry.
+    APPEND console=ttyS0,115200 console=tty0
 
 LABEL safe
     MENU LABEL DriveWipe (safe mode - no ACPI, no SMP)
@@ -218,7 +261,7 @@ LABEL serial
     MENU LABEL DriveWipe (serial console ttyS0)
     LINUX /boot/vmlinuz
     INITRD /boot/initramfs.${EXT}
-    APPEND console=ttyS0,115200 console=tty0
+    APPEND console=tty0 console=ttyS0,115200
 
 LABEL selftest
     MENU LABEL Self-test (non-interactive, powers off)

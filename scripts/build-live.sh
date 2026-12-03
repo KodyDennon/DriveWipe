@@ -124,14 +124,18 @@ fi
 
 echo "Stage 3: Assembling live image filesystem..."
 
-# Create the main Dockerfile for the live image
+# The live system is the Alpine root filesystem itself with DriveWipe added on
+# top, exported whole with `docker export`. An earlier version staged files in
+# /drivewipe-live and exported only that directory, so the image had DriveWipe
+# but no /bin/sh, no libc and no kernel modules, and the kernel panicked with
+# "No working init found".
 cat > "$BUILD_DIR/Dockerfile" << 'DOCKERFILE'
 FROM alpine:3.21
 
-# Install base packages
 RUN apk add --no-cache \
     linux-lts \
     busybox \
+    kmod \
     eudev \
     util-linux \
     nvme-cli \
@@ -151,52 +155,30 @@ RUN apk add --no-cache \
     dmidecode \
     lm-sensors \
     dhcpcd \
-    curl \
-    syslinux \
-    grub-efi
+    curl
 
-# Create directory structure
-RUN mkdir -p \
-    /drivewipe-live/boot/syslinux \
-    /drivewipe-live/boot/grub \
-    /drivewipe-live/usr/local/bin \
-    /drivewipe-live/etc/local.d \
-    /drivewipe-live/lib/modules
+# The single binary; drivewipe-tui is a symlink that makes it open the
+# terminal interface.
+COPY drivewipe /usr/local/bin/drivewipe
+RUN chmod 755 /usr/local/bin/drivewipe \
+ && ln -sf drivewipe /usr/local/bin/drivewipe-tui
 
-# Copy kernel and initramfs
-RUN cp /boot/vmlinuz-lts /drivewipe-live/boot/ && \
-    cp /boot/initramfs-lts /drivewipe-live/boot/
+COPY init-script.sh /etc/local.d/drivewipe.start
+RUN chmod 755 /etc/local.d/drivewipe.start
 
-# Copy the single binary; drivewipe-tui is a symlink that makes it open the
-# terminal interface, which is what the live environment boots into.
-COPY drivewipe /drivewipe-live/usr/local/bin/drivewipe
-RUN ln -sf drivewipe /drivewipe-live/usr/local/bin/drivewipe-tui
+# The kernel module, when one was built, goes where modprobe finds it. kmod/
+# is empty otherwise: no placeholder file is shipped.
+COPY kmod/ /tmp/kmod/
+RUN kver="$(ls /lib/modules | head -1)" \
+ && if [ -f /tmp/kmod/drivewipe.ko ]; then \
+        mkdir -p "/lib/modules/$kver/extra" \
+     && cp /tmp/kmod/drivewipe.ko "/lib/modules/$kver/extra/" ; \
+    fi \
+ && depmod "$kver" \
+ && rm -rf /tmp/kmod
 
-# Copy configs
-COPY init-script.sh /drivewipe-live/etc/local.d/drivewipe.start
-COPY syslinux.cfg /drivewipe-live/boot/syslinux/syslinux.cfg
-COPY grub.cfg /drivewipe-live/boot/grub/grub.cfg
-
-# Copy kernel module if present
-COPY drivewipe.ko* /drivewipe-live/lib/modules/
-
-# Create live environment marker
-RUN echo "DriveWipe Live Environment" > /drivewipe-live/etc/drivewipe-live
-
-# Set permissions
-RUN chmod +x /drivewipe-live/usr/local/bin/* \
-    /drivewipe-live/etc/local.d/*.start
-
-# Create essential directories for runtime
-RUN mkdir -p \
-    /drivewipe-live/proc \
-    /drivewipe-live/sys \
-    /drivewipe-live/dev \
-    /drivewipe-live/tmp \
-    /drivewipe-live/run \
-    /drivewipe-live/var/log
-
-CMD ["tar", "-C", "/drivewipe-live", "-cf", "-", "."]
+RUN echo "DriveWipe Live Environment" > /etc/drivewipe-live \
+ && mkdir -p /root /var/log
 DOCKERFILE
 
 # Copy binaries and configs into build context
@@ -205,12 +187,11 @@ cp "$ROOT_DIR/target/$MUSL_TARGET/release/drivewipe" "$BUILD_DIR/" || {
     exit 1
 }
 cp "$LIVE_DIR/alpine-config/init-script.sh" "$BUILD_DIR/"
-cp "$LIVE_DIR/syslinux.cfg" "$BUILD_DIR/"
-cp "$LIVE_DIR/grub.cfg" "$BUILD_DIR/"
 
-# Kernel module (create empty placeholder if not built)
-if [ "$HAS_KMOD" -eq 0 ]; then
-    touch "$BUILD_DIR/drivewipe.ko"
+rm -rf "$BUILD_DIR/kmod"
+mkdir -p "$BUILD_DIR/kmod"
+if [ "$HAS_KMOD" -eq 1 ]; then
+    cp "$BUILD_DIR/drivewipe.ko" "$BUILD_DIR/kmod/"
 fi
 
 echo ""
@@ -218,9 +199,11 @@ echo "Stage 3b: Building Docker image..."
 docker build -t drivewipe-live-builder "$BUILD_DIR"
 
 echo ""
-echo "Stage 3c: Extracting filesystem..."
-docker run --rm drivewipe-live-builder > "$BUILD_DIR/rootfs.tar"
-echo "  [OK] Rootfs extracted ($(du -sh "$BUILD_DIR/rootfs.tar" | cut -f1))"
+echo "Stage 3c: Exporting the root filesystem..."
+CID="$(docker create drivewipe-live-builder /bin/true)"
+docker export "$CID" > "$BUILD_DIR/rootfs.tar"
+docker rm "$CID" >/dev/null
+echo "  [OK] Rootfs exported ($(du -sh "$BUILD_DIR/rootfs.tar" | cut -f1))"
 echo ""
 
 # ── Stage 4: Create bootable ISO ────────────────────────────────────────────
@@ -232,7 +215,8 @@ echo ""
 
 echo "Stage 4: Building bootable ISO..."
 
-"$ROOT_DIR/scripts/build-iso.sh" \
+# build-iso.sh also writes the kernel and initramfs it boots to output/, for PXE.
+PXE_OUT="$ROOT_DIR/output" "$ROOT_DIR/scripts/build-iso.sh" \
     "$BUILD_DIR/rootfs.tar" \
     "$OUTPUT" \
     "${DRIVEWIPE_LIVE_VERSION:-dev}"
@@ -251,24 +235,17 @@ echo ""
 
 echo "Stage 5: Generating PXE boot artifacts..."
 
-mkdir -p "$PXE_DIR/tftpboot" "$PXE_DIR/http"
+rm -rf "$PXE_DIR"
+mkdir -p "$PXE_DIR/tftpboot"
 
-# Extract kernel and initramfs for PXE
-docker run --rm drivewipe-live-builder sh -c \
-    "cat /drivewipe-live/boot/vmlinuz-lts" \
-    > "$PXE_DIR/tftpboot/vmlinuz-lts" 2>/dev/null || true
+# PXE boots the same kernel and initramfs as the ISO. It used to ship Alpine's
+# stock initramfs-lts, which knows nothing about DriveWipe.
+cp "$ROOT_DIR/output/vmlinuz" "$PXE_DIR/tftpboot/vmlinuz"
+cp "$ROOT_DIR/output/initramfs.img" "$PXE_DIR/tftpboot/initramfs.img"
 
-docker run --rm drivewipe-live-builder sh -c \
-    "cat /drivewipe-live/boot/initramfs-lts" \
-    > "$PXE_DIR/tftpboot/initramfs-lts" 2>/dev/null || true
-
-# Copy iPXE scripts if available
 if [ -d "$LIVE_DIR/pxe/ipxe" ]; then
-    cp "$LIVE_DIR/pxe/ipxe/"*.ipxe "$PXE_DIR/tftpboot/" 2>/dev/null || true
+    cp "$LIVE_DIR/pxe/ipxe/"*.ipxe "$PXE_DIR/tftpboot/"
 fi
-
-# Copy the rootfs tarball for HTTP boot
-cp "$BUILD_DIR/rootfs.tar" "$PXE_DIR/http/" 2>/dev/null || true
 
 # Copy dnsmasq config
 if [ -f "$LIVE_DIR/pxe/dnsmasq.conf" ]; then

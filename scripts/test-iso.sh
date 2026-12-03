@@ -8,7 +8,7 @@
 # must carry a boot record, must boot, must start DriveWipe, and must enumerate
 # the disks presented to it.
 #
-# Two checks, because they cover different failures:
+# Three checks, because they cover different failures:
 #
 #   1. The ISO carries an El Torito boot record and the isolinux payload, which
 #      is what makes the *media* bootable.
@@ -16,6 +16,8 @@
 #      that sees attached SATA and NVMe disks, which is what makes the *system*
 #      work. These are booted directly so the self-test can be selected on the
 #      kernel command line; `-append` is not available when booting `-cdrom`.
+#   3. The interactive entry runs the start script and the TUI draws its menu
+#      on the console.
 #
 # Usage: scripts/test-iso.sh <image.iso>
 
@@ -134,6 +136,44 @@ if grep -q "DRIVEWIPE_SELFTEST_BEGIN" "$LOG"; then
 else
     fail "self-test never started"
     tail -25 "$LOG" | sed 's/^/        /'
+fi
+
+# ── 3. The interactive boot reaches a usable TUI ────────────────────────────
+#
+# What an operator gets: the start script loads drivers, counts the drives and
+# opens the TUI on the console. A serial console reports a 0x0 size, and the
+# TUI once drew nothing there, so check that its menu actually appears. The
+# TUI never exits by itself; timeout ends the VM once it has had time to draw.
+
+echo
+echo "  booting the interactive entry..."
+
+timeout 90 qemu-system-x86_64 "${ACCEL[@]}" \
+    -m 3072 -smp 2 \
+    -kernel "$KERNEL" -initrd "$INITRD" \
+    -append "console=ttyS0,115200" \
+    -drive file="$WORK/sata.img",format=raw,if=none,id=sata0 \
+    -device ich9-ahci,id=ahci \
+    -device ide-hd,drive=sata0,bus=ahci.0 \
+    -drive file="$WORK/nvme.img",format=raw,if=none,id=nvme0 \
+    -device nvme,drive=nvme0,serial=DWTEST0001 \
+    -display none -serial "file:$WORK/tui.log" -no-reboot \
+    </dev/null >/dev/null 2>&1 || true
+
+TUI_LOG="$WORK/tui.log"
+grep -aq "Found 2 drives (1 SATA/SAS, 1 NVMe)" "$TUI_LOG" \
+    && pass "start script counted both drives" \
+    || fail "start script miscounted drives: $(grep -a 'Found' "$TUI_LOG" | tr -d '\r' | head -1)"
+
+grep -aq "Starting DriveWipe TUI" "$TUI_LOG" \
+    && pass "start script reached the TUI" \
+    || fail "start script never launched the TUI"
+
+if sed -n '/Starting DriveWipe TUI/,$p' "$TUI_LOG" | grep -aqE "How would you like to use it|Secure Wipe"; then
+    pass "TUI drew its first screen on the console"
+else
+    fail "TUI drew nothing on the console"
+    tail -c 600 "$TUI_LOG" | sed 's/^/        /'
 fi
 
 echo

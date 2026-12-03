@@ -39,3 +39,8 @@ drivewipe-v*.tar.gz
 drivewipe-v*.zip
 drivewipe-v*.sha256
 target/dist/
+
+# Live image outputs (scripts/build-live.sh)
+/drivewipe-live.iso
+/drivewipe-live-v*-pxe.tar.gz
+/output/

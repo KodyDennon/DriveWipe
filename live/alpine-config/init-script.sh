@@ -12,7 +12,9 @@
 # 7. Configures networking for PXE-booted systems
 # 8. Launches the DriveWipe TUI in live mode
 
-set -e
+# No `set -e`: this runs at boot, and one failing helper (a driver that is not
+# present, a suspend the firmware refuses) must not keep the operator from the
+# TUI. Every step below handles its own failure.
 
 # ── Environment ──────────────────────────────────────────────────────────────
 
@@ -115,8 +117,9 @@ udevadm settle --timeout=15 2>/dev/null || true
 sleep 2
 
 # Count detected drives
-SATA_COUNT=$(ls /sys/block/sd* 2>/dev/null | wc -l || echo 0)
-NVME_COUNT=$(ls /sys/block/nvme* 2>/dev/null | wc -l || echo 0)
+# -d: without it ls lists each device directory's contents, not the devices.
+SATA_COUNT=$(ls -d /sys/block/sd* 2>/dev/null | wc -l)
+NVME_COUNT=$(ls -d /sys/block/nvme* 2>/dev/null | wc -l)
 TOTAL_DRIVES=$((SATA_COUNT + NVME_COUNT))
 echo "    [OK] Found ${TOTAL_DRIVES} drives (${SATA_COUNT} SATA/SAS, ${NVME_COUNT} NVMe)"
 
@@ -229,6 +232,12 @@ echo ""
 
 echo "[*] Starting DriveWipe TUI..."
 sleep 1
+
+# A serial console reports its size as 0x0, and the TUI then draws nothing.
+# Give it the standard 80x24 unless the terminal already knows better.
+case "$(stty size 2>/dev/null)" in
+    ""|"0 0") stty rows 24 cols 80 2>/dev/null || true ;;
+esac
 
 if [ -x /usr/local/bin/drivewipe-tui ]; then
     /usr/local/bin/drivewipe-tui --live
