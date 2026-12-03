@@ -15,7 +15,7 @@ Decisions already made by the maintainer:
 - **Live image moves to Debian/Ubuntu** so it boots with Secure Boot enabled.
 - **Name stays DriveWipe.**
 - **Formal certification:** later, once the hardware matrix has passed.
-- **3.0.0** (2026-12-02) ships signed reports, refuse-before-write firmware
+- **3.0.1** (2026-12-02; 3.0.0 was tagged but not released) ships signed reports, refuse-before-write firmware
   checks and the `drive-tools` split. Next, in this order of attention: ATA
   SANITIZE, the Debian live image, and ITAD audit fields (sections 2, 4 and 3).
 - **Device tests run on the Linux devbox** (privileged Docker for loop devices,
