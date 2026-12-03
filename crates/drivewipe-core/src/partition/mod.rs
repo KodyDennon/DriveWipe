@@ -1,6 +1,7 @@
 pub mod filesystem;
 pub mod gpt;
 pub mod mbr;
+#[cfg(feature = "drive-tools")]
 pub mod ops;
 pub mod types;
 

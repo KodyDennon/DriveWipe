@@ -2,44 +2,8 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
 use crate::app::App;
+use crate::menu::MenuItem;
 use crate::ui;
-
-const MENU_ITEMS: &[(&str, &str, &str)] = &[
-    (
-        "1",
-        "Secure Wipe",
-        "Sanitize drives with NIST/IEEE compliant methods",
-    ),
-    (
-        "2",
-        "Drive Health",
-        "SMART data, NVMe health logs, benchmarks",
-    ),
-    ("3", "Drive Clone", "Block-level or partition-aware cloning"),
-    ("4", "Partition Manager", "View and manage drive partitions"),
-    (
-        "5",
-        "Forensic Analysis",
-        "Entropy analysis, signature scanning",
-    ),
-    ("6", "Settings", "Configure application preferences"),
-];
-
-#[cfg(all(feature = "live", target_os = "linux"))]
-const LIVE_MENU_ITEMS: &[(&str, &str, &str)] = &[
-    (
-        "7",
-        "Live Dashboard",
-        "System overview, drives, HPA/DCO summary",
-    ),
-    ("8", "HPA/DCO Manager", "Detect and remove hidden areas"),
-    (
-        "9",
-        "ATA Security",
-        "Security state, freeze/unfreeze drives",
-    ),
-    ("0", "Kernel Module", "Module status and capabilities"),
-];
 
 /// Draw the main menu hub screen.
 pub fn draw(frame: &mut Frame, app: &mut App) {
@@ -77,22 +41,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let inner = menu_block.inner(chunks[1]);
     frame.render_widget(menu_block, chunks[1]);
 
-    let mut all_items: Vec<(&str, &str, &str)> = MENU_ITEMS.to_vec();
-
-    #[cfg(all(feature = "live", target_os = "linux"))]
-    if app.live_mode {
-        // In live mode, replace "Quit" position with live items, then add Quit at end
-        all_items.extend_from_slice(LIVE_MENU_ITEMS);
-    }
-
-    // Always add Quit as last item
-    let quit_key = if is_live { "Q" } else { "7" };
-    all_items.push((quit_key, "Quit", "Exit DriveWipe"));
+    let all_items = app.main_menu_items();
 
     let items: Vec<ListItem> = all_items
         .iter()
         .enumerate()
-        .map(|(i, (key, label, desc))| {
+        .map(|(i, item)| {
             let is_selected = i == app.main_menu_index;
             let arrow = if is_selected { ">" } else { " " };
 
@@ -108,11 +62,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                 Style::default().fg(Color::DarkGray)
             };
 
-            // Live-specific items get amber accent
-            #[cfg(all(feature = "live", target_os = "linux"))]
-            let is_live_item = app.live_mode && i >= MENU_ITEMS.len() && i < all_items.len() - 1;
-            #[cfg(not(all(feature = "live", target_os = "linux")))]
-            let is_live_item = false;
+            let key = if *item == MenuItem::Quit {
+                'q'
+            } else {
+                crate::menu::digit_for(i).unwrap_or(' ')
+            };
+            let is_live_item = item.is_live();
 
             let key_style = if is_live_item {
                 Style::default().fg(Color::Yellow)
@@ -123,8 +78,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             ListItem::new(Line::from(vec![
                 Span::styled(format!(" {arrow} "), Style::default().fg(Color::Yellow)),
                 Span::styled(format!("[{key}] "), key_style),
-                Span::styled(format!("{label:<22}"), style),
-                Span::styled(desc.to_string(), desc_style),
+                Span::styled(format!("{:<22}", item.label()), style),
+                Span::styled(item.description(), desc_style),
             ]))
         })
         .collect();
@@ -226,12 +181,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(status_lines), status_inner);
 
     // Status bar
-    let hint_range = if is_live { "1-0" } else { "1-7" };
+    let hint_range = match all_items.len() - 1 {
+        n @ 1..=9 => format!("1-{n}"),
+        _ => "1-0".to_string(),
+    };
     ui::status_bar(
         frame,
         chunks[3],
         &[
-            (hint_range, "Select"),
+            (hint_range.as_str(), "Select"),
             ("Enter", "Open"),
             ("Ctrl-L", "Lock"),
             ("?", "Help"),

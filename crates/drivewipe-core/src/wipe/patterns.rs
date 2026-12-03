@@ -22,6 +22,19 @@ pub trait PatternGenerator {
 
     /// Returns a human-readable name describing this pattern.
     fn name(&self) -> &str;
+
+    /// The key and nonce that reproduce this generator's output, for
+    /// generators whose output is random. Recorded so an interrupted pass can
+    /// be resumed with the same keystream.
+    fn random_seed(&self) -> Option<([u8; 32], [u8; 16])> {
+        None
+    }
+
+    /// Replace this generator's seed with one recorded earlier. Returns
+    /// `false` for generators that have no seed.
+    fn restore_seed(&mut self, _key: [u8; 32], _nonce: [u8; 16]) -> bool {
+        false
+    }
 }
 
 /// Fills the buffer with all zero bytes (`0x00`).
@@ -108,6 +121,15 @@ impl PatternGenerator for RandomFill {
 
     fn name(&self) -> &str {
         "RandomFill (AES-256-CTR)"
+    }
+
+    fn random_seed(&self) -> Option<([u8; 32], [u8; 16])> {
+        Some(self.seed())
+    }
+
+    fn restore_seed(&mut self, key: [u8; 32], nonce: [u8; 16]) -> bool {
+        self.rng = AesCtrRng::from_seed(key, nonce);
+        true
     }
 }
 

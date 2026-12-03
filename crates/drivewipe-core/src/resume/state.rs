@@ -5,6 +5,16 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{DriveWipeError, Result};
+use crate::types::{DriveInfo, SanitizationLevel};
+
+/// Seed of the random pass in progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassSeed {
+    /// 1-indexed pass the seed belongs to.
+    pub pass: u32,
+    pub key: [u8; 32],
+    pub nonce: [u8; 16],
+}
 
 /// Serializable snapshot of an in-progress wipe session, persisted to disk
 /// so that an interrupted wipe can be resumed from the last checkpoint.
@@ -23,6 +33,23 @@ pub struct WipeState {
     pub started_at: DateTime<Utc>,
     pub last_updated: DateTime<Utc>,
     pub verify_after: bool,
+    /// Seed of the random pass in progress, so a resumed pass continues the
+    /// same keystream and still verifies.
+    #[serde(default)]
+    pub pass_seed: Option<PassSeed>,
+    /// Whether the method's pre-pass stage (e.g. a controller sanitize) has
+    /// already run; it is not repeated on resume.
+    #[serde(default)]
+    pub pre_passes_done: bool,
+    /// Level a pre-pass controller sanitize reached.
+    #[serde(default)]
+    pub firmware_level: Option<SanitizationLevel>,
+    /// Notes from stages that already ran.
+    #[serde(default)]
+    pub stage_notes: Vec<String>,
+    /// Warnings from stages that already ran.
+    #[serde(default)]
+    pub stage_warnings: Vec<String>,
 }
 
 impl WipeState {
@@ -52,7 +79,26 @@ impl WipeState {
             started_at: now,
             last_updated: now,
             verify_after,
+            pass_seed: None,
+            pre_passes_done: false,
+            firmware_level: None,
+            stage_notes: Vec::new(),
+            stage_warnings: Vec::new(),
         }
+    }
+
+    /// Whether this state was recorded for exactly this drive.
+    ///
+    /// A serial alone is not enough: USB bridges and some virtual disks report
+    /// an empty or shared serial, and resuming onto the wrong drive would
+    /// leave the real target partly unwiped. Serial, model and capacity must
+    /// all match, and an empty serial never matches.
+    pub fn matches_drive(&self, drive: &DriveInfo) -> bool {
+        let serial = drive.serial.trim();
+        !serial.is_empty()
+            && self.device_serial.trim() == serial
+            && self.device_model.trim() == drive.model.trim()
+            && self.device_capacity == drive.capacity
     }
 
     /// Save state to a file in the sessions directory as JSON.
@@ -131,22 +177,22 @@ impl WipeState {
         Ok(results)
     }
 
-    /// Find a resumable session for a specific device serial.
-    pub fn find_for_device(sessions_dir: &Path, serial: &str) -> Result<Option<Self>> {
+    /// Find a resumable session recorded for exactly this drive.
+    pub fn find_for_drive(sessions_dir: &Path, drive: &DriveInfo) -> Result<Option<Self>> {
         let all = Self::find_incomplete(sessions_dir)?;
-        Ok(all.into_iter().find(|s| s.device_serial == serial))
+        Ok(all.into_iter().find(|s| s.matches_drive(drive)))
     }
 
-    /// Find a resumable session matching both device serial and wipe method.
-    pub fn find_for_device_and_method(
+    /// Find a resumable session for exactly this drive and wipe method.
+    pub fn find_for_drive_and_method(
         sessions_dir: &Path,
-        serial: &str,
+        drive: &DriveInfo,
         method_id: &str,
     ) -> Result<Option<Self>> {
         let all = Self::find_incomplete(sessions_dir)?;
         Ok(all
             .into_iter()
-            .find(|s| s.device_serial == serial && s.method_id == method_id))
+            .find(|s| s.matches_drive(drive) && s.method_id == method_id))
     }
 
     /// Delete the state file (called on completion).

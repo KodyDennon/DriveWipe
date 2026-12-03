@@ -1,3 +1,4 @@
+pub mod markers;
 pub mod pattern_verify;
 pub mod zero_verify;
 

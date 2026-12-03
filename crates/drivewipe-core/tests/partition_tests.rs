@@ -1,3 +1,6 @@
+// Partition editing is part of the optional drive tools.
+#![cfg(feature = "drive-tools")]
+
 mod common;
 
 use drivewipe_core::partition::PartitionTable;

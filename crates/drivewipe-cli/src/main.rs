@@ -25,7 +25,9 @@ mod progress;
 
 #[derive(Parser)]
 #[command(name = "drivewipe")]
-#[command(about = "Secure data sanitization tool \u{2014} NIST SP 800-88 / IEEE 2883 compliant")]
+#[command(
+    about = "Secure data sanitization tool \u{2014} NIST SP 800-88 / IEEE 2883 Clear and Purge, verified"
+)]
 #[command(version)]
 #[command(propagate_version = true)]
 struct Cli {
@@ -116,6 +118,35 @@ enum Commands {
         #[arg(short, long)]
         output: Option<String>,
     },
+    /// Check a report's signature
+    VerifyReport {
+        /// JSON report to check
+        #[arg(short, long)]
+        input: String,
+        /// Accept only signatures by this key (public key in hex, or its key
+        /// ID). Repeat for several keys. Without it, any valid signature is
+        /// accepted and its key ID printed for you to check.
+        #[arg(long = "trusted-key")]
+        trusted_keys: Vec<String>,
+    },
+    /// Show the key this installation signs reports with
+    SigningKey,
+    /// Factory-reset a self-encrypting (Opal) drive with the PSID from its
+    /// label, when its owner password is unknown. Erases everything on it.
+    PsidRevert {
+        /// Device path (e.g., /dev/nvme0n1)
+        #[arg(short, long)]
+        device: String,
+        /// The 32-character PSID; asked for if omitted
+        #[arg(long)]
+        psid: Option<String>,
+        /// Skip interactive confirmation (requires --yes-i-know-what-im-doing)
+        #[arg(long)]
+        force: bool,
+        /// Required with --force
+        #[arg(long)]
+        yes_i_know_what_im_doing: bool,
+    },
     /// Manage the wipe queue
     Queue {
         #[command(subcommand)]
@@ -152,6 +183,7 @@ enum Commands {
         device: String,
     },
     /// Clone a drive
+    #[cfg(feature = "drive-tools")]
     Clone {
         /// Source device path
         #[arg(short, long)]
@@ -170,6 +202,7 @@ enum Commands {
         encrypt: bool,
     },
     /// Manage partitions
+    #[cfg(feature = "drive-tools")]
     Partition {
         #[command(subcommand)]
         action: PartitionAction,
@@ -229,6 +262,7 @@ enum QueueAction {
     Cancel,
 }
 
+#[cfg(feature = "drive-tools")]
 #[derive(Subcommand)]
 enum PartitionAction {
     /// List partitions on a device
@@ -457,6 +491,16 @@ async fn cli_main() {
     }
 }
 
+/// Clone and partition commands, which write to drives, need privileges too.
+fn drive_tool_command(command: &Commands) -> bool {
+    #[cfg(feature = "drive-tools")]
+    if matches!(command, Commands::Clone { .. } | Commands::Partition { .. }) {
+        return true;
+    }
+    let _ = command;
+    false
+}
+
 async fn run(cli: Cli) -> Result<()> {
     // Load configuration.
     let config = if let Some(ref path) = cli.config {
@@ -473,15 +517,17 @@ async fn run(cli: Cli) -> Result<()> {
     let needs_privilege = matches!(
         &cli.command,
         Commands::Wipe { .. }
+            | Commands::PsidRevert { .. }
             | Commands::Live { .. }
             | Commands::Queue { .. }
             | Commands::Resume { .. }
-            | Commands::Clone { .. }
-            | Commands::Partition { .. }
-    );
+    ) || drive_tool_command(&cli.command);
     let touches_no_device = matches!(
         &cli.command,
-        Commands::Methods { .. } | Commands::Report { .. }
+        Commands::Methods { .. }
+            | Commands::Report { .. }
+            | Commands::VerifyReport { .. }
+            | Commands::SigningKey
     );
     if let Err(e) = privilege::check_privileges() {
         if needs_privilege {
@@ -552,6 +598,7 @@ async fn run(cli: Cli) -> Result<()> {
                 verify_each_pass,
                 report_pdf.as_deref(),
                 dry_run,
+                None,
             )
             .await
         }
@@ -564,6 +611,17 @@ async fn run(cli: Cli) -> Result<()> {
             format,
             output,
         } => commands::report::run(&config, &input, &format, output.as_deref()).await,
+        Commands::VerifyReport {
+            input,
+            trusted_keys,
+        } => commands::report::verify(&input, &trusted_keys),
+        Commands::SigningKey => commands::report::show_signing_key(),
+        Commands::PsidRevert {
+            device,
+            psid,
+            force,
+            yes_i_know_what_im_doing,
+        } => commands::psid::run(&device, psid.as_deref(), force, yes_i_know_what_im_doing).await,
         Commands::Queue { action } => match action {
             QueueAction::Add { device, method } => {
                 commands::queue::add(&config, &device, &method).await
@@ -585,6 +643,7 @@ async fn run(cli: Cli) -> Result<()> {
             compare,
         } => commands::health::run(&config, &device, save, compare.as_deref()).await,
         Commands::Profile { device } => commands::profile::run(&config, &device).await,
+        #[cfg(feature = "drive-tools")]
         Commands::Clone {
             source,
             target,
@@ -603,6 +662,7 @@ async fn run(cli: Cli) -> Result<()> {
             )
             .await
         }
+        #[cfg(feature = "drive-tools")]
         Commands::Partition { action } => match action {
             PartitionAction::List { device } => commands::partition::list(&config, &device).await,
             PartitionAction::Create {

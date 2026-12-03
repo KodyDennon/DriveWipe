@@ -17,6 +17,7 @@ use drivewipe_core::types::*;
 use drivewipe_core::wipe::WipeMethodRegistry;
 
 use crate::event::{self, AppEvent, EventHandler};
+use crate::menu::MenuItem;
 use crate::ui;
 use crate::ui::settings_screen::{SETTINGS, SettingKind};
 
@@ -40,8 +41,11 @@ pub enum AppScreen {
     Help,
     DriveHealth,
     HealthComparison,
+    #[cfg(feature = "drive-tools")]
     CloneSetup,
+    #[cfg(feature = "drive-tools")]
     CloneProgress,
+    #[cfg(feature = "drive-tools")]
     PartitionManager,
     ForensicAnalysis,
     Settings,
@@ -459,13 +463,13 @@ impl App {
 
             // Wait for an event.
             match event_handler.next().await {
-                Ok(AppEvent::Key(key)) => self.handle_key(key).await,
-                Ok(AppEvent::Progress(evt)) => self.handle_progress(evt),
-                Ok(AppEvent::Tick) => self.handle_tick(),
-                Ok(AppEvent::Resize(_, _)) => {
+                Some(AppEvent::Key(key)) => self.handle_key(key).await,
+                Some(AppEvent::Progress(evt)) => self.handle_progress(evt),
+                Some(AppEvent::Tick) => self.handle_tick(),
+                Some(AppEvent::Resize(_, _)) => {
                     // Terminal will auto-resize on next draw.
                 }
-                Err(_) => {
+                None => {
                     // Channel closed, exit.
                     self.should_quit = true;
                 }
@@ -508,7 +512,7 @@ impl App {
         if self.quit_confirm {
             match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    if self.screen == AppScreen::Wiping || self.screen == AppScreen::CloneProgress {
+                    if self.operation_running() {
                         self.cancel_token.cancel();
                         self.log_push("Cancelling active operations...".into());
                     }
@@ -523,7 +527,7 @@ impl App {
 
         // Ctrl-C always triggers quit or cancel.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if self.screen == AppScreen::Wiping || self.screen == AppScreen::CloneProgress {
+            if self.operation_running() {
                 self.quit_confirm = true;
             } else {
                 self.should_quit = true;
@@ -564,8 +568,11 @@ impl App {
             AppScreen::Help => self.handle_help_key(key).await,
             AppScreen::DriveHealth => self.handle_health_key(key).await,
             AppScreen::HealthComparison => self.handle_health_key(key).await,
+            #[cfg(feature = "drive-tools")]
             AppScreen::CloneSetup => self.handle_clone_setup_key(key).await,
+            #[cfg(feature = "drive-tools")]
             AppScreen::CloneProgress => self.handle_wiping_key(key).await,
+            #[cfg(feature = "drive-tools")]
             AppScreen::PartitionManager => self.handle_partition_key(key).await,
             AppScreen::ForensicAnalysis => self.handle_forensic_key(key).await,
             AppScreen::Settings => self.handle_settings_key(key).await,
@@ -982,9 +989,7 @@ impl App {
             }
             KeyCode::Char('i') => {
                 // Toggle info popup for selected drive.
-                if self.table_state.selected().is_some() {
-                    self.show_info_popup = !self.show_info_popup;
-                }
+                self.show_info_popup ^= self.table_state.selected().is_some();
             }
             KeyCode::Char('r') => {
                 self.refresh_drives().await;
@@ -1192,128 +1197,111 @@ impl App {
     // ── Main menu keys ─────────────────────────────────────────────────
 
     async fn handle_main_menu_key(&mut self, key: KeyEvent) {
-        let menu_items = self.main_menu_item_count();
+        let items = self.main_menu_items();
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
-                self.should_quit = true;
-            }
+            KeyCode::Esc => self.should_quit = true,
             KeyCode::Up | KeyCode::Char('k') => {
-                if self.main_menu_index > 0 {
-                    self.main_menu_index -= 1;
-                }
+                self.main_menu_index = self.main_menu_index.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.main_menu_index < menu_items - 1 {
-                    self.main_menu_index += 1;
+                self.main_menu_index = (self.main_menu_index + 1).min(items.len() - 1);
+            }
+            KeyCode::Enter => {
+                if let Some(&item) = items.get(self.main_menu_index) {
+                    self.open_menu_item(item).await;
                 }
             }
-            KeyCode::Enter => self.activate_main_menu_item().await,
-            // Quick access keys
-            KeyCode::Char('w') | KeyCode::Char('1') => {
-                self.refresh_drives().await;
-                self.screen = AppScreen::DriveSelection;
-            }
-            KeyCode::Char('h') | KeyCode::Char('2') => {
-                self.refresh_drives().await;
-                self.screen = AppScreen::DriveHealth;
-            }
-            KeyCode::Char('c') | KeyCode::Char('3') => {
-                self.refresh_drives().await;
-                self.clone_source_index = None;
-                self.clone_target_index = None;
-                self.screen = AppScreen::CloneSetup;
-            }
-            KeyCode::Char('p') | KeyCode::Char('4') => {
-                self.refresh_drives().await;
-                self.screen = AppScreen::PartitionManager;
-            }
-            KeyCode::Char('f') | KeyCode::Char('5') => {
-                self.refresh_drives().await;
-                self.forensic_result_lines.clear();
-                self.screen = AppScreen::ForensicAnalysis;
-            }
-            KeyCode::Char('s') | KeyCode::Char('6') => {
-                self.settings_index = 0;
-                self.screen = AppScreen::Settings;
+            KeyCode::Char(c) => {
+                let by_digit = crate::menu::index_for_digit(c)
+                    .and_then(|i| items.get(i))
+                    .filter(|item| **item != MenuItem::Quit);
+                let by_letter = items.iter().find(|item| item.letter() == Some(c));
+                if let Some(&item) = by_digit.or(by_letter) {
+                    self.open_menu_item(item).await;
+                }
             }
             _ => {}
         }
     }
 
-    /// Number of items in the main menu (varies if live mode is active).
-    pub fn main_menu_item_count(&self) -> usize {
-        #[cfg(all(feature = "live", target_os = "linux"))]
-        if self.live_mode {
-            return 11; // 7 base + 4 live items
+    /// Whether a wipe or clone is in progress, so quitting must cancel it.
+    fn operation_running(&self) -> bool {
+        #[cfg(feature = "drive-tools")]
+        if self.screen == AppScreen::CloneProgress {
+            return true;
         }
-        7
+        self.screen == AppScreen::Wiping
     }
 
-    /// Activate the currently selected main menu item.
-    async fn activate_main_menu_item(&mut self) {
-        match self.main_menu_index {
-            0 => {
+    /// The main menu's entries, as currently shown.
+    pub fn main_menu_items(&self) -> Vec<MenuItem> {
+        #[cfg(all(feature = "live", target_os = "linux"))]
+        let live = self.live_mode;
+        #[cfg(not(all(feature = "live", target_os = "linux")))]
+        let live = false;
+        MenuItem::all(live)
+    }
+
+    /// Number of items in the main menu (varies if live mode is active).
+    pub fn main_menu_item_count(&self) -> usize {
+        self.main_menu_items().len()
+    }
+
+    /// Open a main menu entry.
+    async fn open_menu_item(&mut self, item: MenuItem) {
+        match item {
+            MenuItem::Wipe => {
                 self.refresh_drives().await;
                 self.screen = AppScreen::DriveSelection;
             }
-            1 => {
+            MenuItem::Health => {
                 self.refresh_drives().await;
                 self.screen = AppScreen::DriveHealth;
             }
-            2 => {
+            #[cfg(feature = "drive-tools")]
+            MenuItem::Clone => {
                 self.refresh_drives().await;
                 self.clone_source_index = None;
                 self.clone_target_index = None;
                 self.clone_mode = "block".to_string();
                 self.screen = AppScreen::CloneSetup;
             }
-            3 => {
+            #[cfg(feature = "drive-tools")]
+            MenuItem::Partitions => {
                 self.refresh_drives().await;
                 self.screen = AppScreen::PartitionManager;
             }
-            4 => {
+            MenuItem::Forensic => {
                 self.refresh_drives().await;
                 self.forensic_result_lines.clear();
                 self.forensic_progress_pct = 0.0;
                 self.screen = AppScreen::ForensicAnalysis;
             }
-            5 => {
+            MenuItem::Settings => {
                 self.settings_index = 0;
                 self.screen = AppScreen::Settings;
             }
-            6 => {
-                #[cfg(all(feature = "live", target_os = "linux"))]
-                if self.live_mode {
-                    // In live mode, index 6 = Live Dashboard
-                    self.screen = AppScreen::LiveDashboard;
-                    return;
-                }
-                self.should_quit = true;
+            #[cfg(all(feature = "live", target_os = "linux"))]
+            MenuItem::LiveDashboard => {
+                self.screen = AppScreen::LiveDashboard;
             }
             #[cfg(all(feature = "live", target_os = "linux"))]
-            7 => {
+            MenuItem::HpaDco => {
                 self.refresh_drives().await;
                 self.live_drive_index = 0;
                 self.screen = AppScreen::HpaDcoManager;
             }
             #[cfg(all(feature = "live", target_os = "linux"))]
-            8 => {
+            MenuItem::AtaSecurity => {
                 self.refresh_drives().await;
                 self.live_drive_index = 0;
                 self.screen = AppScreen::AtaSecurityManager;
             }
             #[cfg(all(feature = "live", target_os = "linux"))]
-            9 => {
+            MenuItem::KernelModule => {
                 self.screen = AppScreen::KernelModuleStatus;
             }
-            #[cfg(feature = "live")]
-            10 => {
-                self.should_quit = true;
-            }
-            _ => {
-                // Non-live mode index 6+ or unknown
-                self.should_quit = true;
-            }
+            MenuItem::Quit => self.should_quit = true,
         }
     }
 
@@ -1469,6 +1457,7 @@ impl App {
 
     // ── Clone setup keys ───────────────────────────────────────────────
 
+    #[cfg(feature = "drive-tools")]
     async fn handle_clone_setup_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -1541,6 +1530,7 @@ impl App {
 
     // ── Partition keys ─────────────────────────────────────────────────
 
+    #[cfg(feature = "drive-tools")]
     async fn handle_partition_key(&mut self, key: KeyEvent) {
         // If a delete confirmation is pending, 'd' again confirms, anything else cancels.
         if self.partition_delete_confirm {
@@ -1694,6 +1684,7 @@ impl App {
     }
 
     /// Execute the confirmed partition delete operation.
+    #[cfg(feature = "drive-tools")]
     fn execute_partition_delete(&mut self) {
         let drive_idx = match self.focused_drive_index {
             Some(idx) => idx,
@@ -1801,9 +1792,8 @@ impl App {
                 self.erase_level_index = self.erase_level_index.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.erase_level_index + 1 < EraseLevel::ALL.len() {
-                    self.erase_level_index += 1;
-                }
+                self.erase_level_index =
+                    (self.erase_level_index + 1).min(EraseLevel::ALL.len() - 1);
             }
             KeyCode::Enter => {
                 let level = EraseLevel::ALL[self.erase_level_index.min(EraseLevel::ALL.len() - 1)];
@@ -1848,9 +1838,8 @@ impl App {
                 self.experience_index = self.experience_index.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.experience_index + 1 < crate::ui::experience_chooser::choice_count() {
-                    self.experience_index += 1;
-                }
+                self.experience_index = (self.experience_index + 1)
+                    .min(crate::ui::experience_chooser::choice_count() - 1);
             }
             KeyCode::Enter => {
                 let choice = crate::ui::experience_chooser::choice_at(self.experience_index);
@@ -1875,14 +1864,10 @@ impl App {
                 self.screen = AppScreen::MainMenu;
             }
             KeyCode::Up | KeyCode::Char('k') => {
-                if self.settings_index > 0 {
-                    self.settings_index -= 1;
-                }
+                self.settings_index = self.settings_index.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.settings_index + 1 < SETTINGS.len() {
-                    self.settings_index += 1;
-                }
+                self.settings_index = (self.settings_index + 1).min(SETTINGS.len() - 1);
             }
             KeyCode::Enter | KeyCode::Char(' ') => {
                 let toggled = match SETTINGS.get(self.settings_index) {
@@ -2321,16 +2306,29 @@ impl App {
 
                 write_debug("Boxed method created");
 
+                // Refuse a firmware method that cannot run before anything
+                // is written to the drive.
+                if let Err(e) = boxed_method.firmware_preflight(&drive_info) {
+                    let _ = progress_tx.send(ProgressEvent::Error {
+                        session_id: Uuid::new_v4(),
+                        message: format!("{e}. Nothing was written."),
+                    });
+                    return;
+                }
+
                 // Clear HPA/DCO before the device is opened, so the wipe covers
                 // the hidden sectors and the session sees the real capacity.
                 let mut drive_info = drive_info;
-                let hidden_outcome = if boxed_method.is_firmware() {
-                    Default::default()
-                } else {
+                let hidden_outcome = if drivewipe_core::hidden::sweep_needed(
+                    &drive_info,
+                    boxed_method.is_firmware(),
+                ) {
                     drivewipe_core::hidden::prepare_for_wipe(
                         &mut drive_info,
                         config.remove_hidden_areas,
                     )
+                } else {
+                    Default::default()
                 };
                 for note in &hidden_outcome.notes {
                     write_debug(&format!("hidden area: {note}"));
@@ -2374,10 +2372,11 @@ impl App {
                     .execute(device.as_mut(), &progress_tx, &cancel_token, None)
                     .await
                 {
-                    Ok(result) => {
+                    Ok(mut result) => {
+                        hidden_outcome.apply_to(&mut result);
                         write_debug(&format!(
-                            "session.execute() returned OK, outcome: {}",
-                            result.outcome
+                            "session.execute() returned OK, outcome: {}, level: {}",
+                            result.outcome, result.sanitization_level
                         ));
                         if auto_report_json {
                             let report_dir = sessions_dir;
@@ -2386,7 +2385,8 @@ impl App {
                             } else {
                                 let json_path =
                                     report_dir.join(format!("{}.json", result.session_id));
-                                let generator = drivewipe_core::report::json::JsonReportGenerator;
+                                let generator =
+                                    drivewipe_core::report::json::JsonReportGenerator::with_local_key();
                                 match drivewipe_core::report::ReportGenerator::generate(
                                     &generator, &result,
                                 ) {
@@ -2422,6 +2422,7 @@ impl App {
 
     // ── Start clone operation ────────────────────────────────────────────
 
+    #[cfg(feature = "drive-tools")]
     fn start_clone(&mut self) {
         let source_idx = match self.clone_source_index {
             Some(i) => i,
@@ -2679,6 +2680,7 @@ impl App {
 
     // ── Read partition table ────────────────────────────────────────────
 
+    #[cfg(feature = "drive-tools")]
     fn read_partition_table(&mut self, drive_idx: usize) {
         if drive_idx >= self.drives.len() {
             return;
@@ -2753,6 +2755,7 @@ impl App {
     }
 }
 
+#[cfg(feature = "drive-tools")]
 fn format_partition_size(bytes: u64) -> String {
     if bytes >= 1_000_000_000_000 {
         format!("{:.1} TB", bytes as f64 / 1_000_000_000_000.0)

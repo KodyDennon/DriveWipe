@@ -4,7 +4,7 @@ version = "2.0.5"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Terminal UI for DriveWipe"
 
 [features]
@@ -14,6 +14,9 @@ pdf-report = ["drivewipe-core/pdf-report"]
 # dashboard). On by default so a stock build is fully featured; the underlying
 # dependency only exists on Linux, and the screens are cfg'd to match.
 live = ["dep:drivewipe-live"]
+# Drive cloning and partition editing. Off by default: DriveWipe ships as an
+# erasure tool, and these screens write to drives for other purposes.
+drive-tools = ["drivewipe-core/drive-tools"]
 
 [dependencies]
 drivewipe-core = { path = "../drivewipe-core" }

@@ -4,6 +4,8 @@
 //! present on the machine generating the certificate.
 
 use super::ReportGenerator;
+use super::data::WipeReport;
+use super::signing::ReportSignature;
 use crate::error::{DriveWipeError, Result};
 use crate::types::{WipeResult, format_bytes};
 
@@ -134,7 +136,60 @@ impl Layout {
 }
 
 impl PdfReportGenerator {
-    fn build_pages(result: &WipeResult) -> Vec<PdfPage> {
+    /// The certificate for a report, carrying the report's signature details
+    /// so a reader can check the signed JSON it was made from.
+    pub fn certificate(&self, report: &WipeReport) -> Result<Vec<u8>> {
+        Self::render(&report.result, Some(report.signature.as_ref()))
+    }
+
+    /// `signature` is `None` when the caller has no report (only a result),
+    /// and `Some(None)` for a report that is unsigned.
+    fn render(result: &WipeResult, signature: Option<Option<&ReportSignature>>) -> Result<Vec<u8>> {
+        let mut doc = PdfDocument::new("Data Sanitization Certificate");
+
+        // Stamp the document with when the wipe finished rather than leaving
+        // printpdf's epoch default, so the certificate's own metadata agrees
+        // with the event it certifies.
+        doc.metadata.info.creator = "DriveWipe".to_string();
+        doc.metadata.info.producer = format!("DriveWipe {}", env!("CARGO_PKG_VERSION"));
+        doc.metadata.info.subject = format!(
+            "Sanitization of {} ({})",
+            result.device_model, result.device_serial
+        );
+        if let Some(ref operator) = result.operator {
+            doc.metadata.info.author = operator.clone();
+        }
+        doc.metadata.info.identifier = result.session_id.to_string();
+        if let Ok(ts) = DateTime::from_unix_timestamp(result.completed_at.timestamp()) {
+            doc.metadata.info.creation_date = ts;
+            doc.metadata.info.modification_date = ts;
+            doc.metadata.info.metadata_date = ts;
+        }
+
+        let pages = Self::build_pages(result, signature);
+
+        let mut warnings = Vec::new();
+        let bytes = doc
+            .with_pages(pages)
+            .save(&PdfSaveOptions::default(), &mut warnings);
+
+        for w in &warnings {
+            log::debug!("PDF writer: {w:?}");
+        }
+
+        if bytes.is_empty() {
+            return Err(DriveWipeError::ReportError(
+                "PDF writer produced no output".to_string(),
+            ));
+        }
+
+        Ok(bytes)
+    }
+
+    fn build_pages(
+        result: &WipeResult,
+        signature: Option<Option<&ReportSignature>>,
+    ) -> Vec<PdfPage> {
         let mut l = Layout::new();
 
         l.line("DATA SANITIZATION CERTIFICATE", TITLE_PT, true);
@@ -152,6 +207,9 @@ impl PdfReportGenerator {
         l.field("Model:", &result.device_model);
         l.field("Serial:", &result.device_serial);
         l.field("Capacity:", format_bytes(result.device_capacity));
+        if let Some(t) = result.device_type {
+            l.field("Media type:", t.to_string());
+        }
         l.field("Path:", result.device_path.display().to_string());
 
         l.heading("SANITIZATION METHOD");
@@ -194,9 +252,19 @@ impl PdfReportGenerator {
                 None => "Not performed",
             },
         );
+        if let Some(ref method) = result.verification_method {
+            for (i, chunk) in wrap(method, 85).into_iter().enumerate() {
+                l.field(if i == 0 { "Method:" } else { "" }, chunk);
+            }
+        }
 
         l.heading("RESULT");
         l.line(format!("Outcome: {}", result.outcome), 12.0, true);
+        l.line(
+            format!("Sanitization level: {}", result.sanitization_level),
+            12.0,
+            true,
+        );
         l.field(
             "Duration:",
             format!("{:.1} seconds", result.total_duration_secs),
@@ -205,8 +273,20 @@ impl PdfReportGenerator {
 
         l.heading("SYSTEM INFORMATION");
         l.field("Hostname:", &result.hostname);
+        if !result.tool_version.is_empty() {
+            l.field("DriveWipe version:", &result.tool_version);
+        }
         if let Some(ref operator) = result.operator {
             l.field("Operator:", operator);
+        }
+
+        if !result.notes.is_empty() {
+            l.heading("NOTES");
+            for n in &result.notes {
+                for chunk in wrap(n, 95) {
+                    l.line(chunk, BODY_PT, false);
+                }
+            }
         }
 
         // Warnings belong on the certificate: an unremovable hidden area or a
@@ -226,6 +306,35 @@ impl PdfReportGenerator {
                 for chunk in wrap(e, 95) {
                     l.line(chunk, BODY_PT, false);
                 }
+            }
+        }
+
+        if let Some(signature) = signature {
+            l.heading("DIGITAL SIGNATURE");
+            match signature {
+                Some(sig) => {
+                    l.field("Algorithm:", sig.algorithm.to_uppercase());
+                    l.field("Key ID:", &sig.key_id);
+                    l.field("Public key:", &sig.public_key);
+                    for (i, chunk) in sig.signature.as_bytes().chunks(64).enumerate() {
+                        let chunk = String::from_utf8_lossy(chunk).into_owned();
+                        l.field(if i == 0 { "Signature:" } else { "" }, chunk);
+                    }
+                    let note = format!(
+                        "The signature covers the JSON report for session {}, not this PDF. \
+                         Check that file with: drivewipe verify-report -i <report.json> \
+                         --trusted-key {}",
+                        result.session_id, sig.key_id
+                    );
+                    for chunk in wrap(&note, 95) {
+                        l.line(chunk, BODY_PT, false);
+                    }
+                }
+                None => l.line(
+                    "Not signed: the report this certificate was made from carries no signature.",
+                    BODY_PT,
+                    false,
+                ),
             }
         }
 
@@ -261,45 +370,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 impl ReportGenerator for PdfReportGenerator {
     fn generate(&self, result: &WipeResult) -> Result<Vec<u8>> {
-        let mut doc = PdfDocument::new("Data Sanitization Certificate");
-
-        // Stamp the document with when the wipe finished rather than leaving
-        // printpdf's epoch default, so the certificate's own metadata agrees
-        // with the event it certifies.
-        doc.metadata.info.creator = "DriveWipe".to_string();
-        doc.metadata.info.producer = format!("DriveWipe {}", env!("CARGO_PKG_VERSION"));
-        doc.metadata.info.subject = format!(
-            "Sanitization of {} ({})",
-            result.device_model, result.device_serial
-        );
-        if let Some(ref operator) = result.operator {
-            doc.metadata.info.author = operator.clone();
-        }
-        doc.metadata.info.identifier = result.session_id.to_string();
-        if let Ok(ts) = DateTime::from_unix_timestamp(result.completed_at.timestamp()) {
-            doc.metadata.info.creation_date = ts;
-            doc.metadata.info.modification_date = ts;
-            doc.metadata.info.metadata_date = ts;
-        }
-
-        let pages = Self::build_pages(result);
-
-        let mut warnings = Vec::new();
-        let bytes = doc
-            .with_pages(pages)
-            .save(&PdfSaveOptions::default(), &mut warnings);
-
-        for w in &warnings {
-            log::debug!("PDF writer: {w:?}");
-        }
-
-        if bytes.is_empty() {
-            return Err(DriveWipeError::ReportError(
-                "PDF writer produced no output".to_string(),
-            ));
-        }
-
-        Ok(bytes)
+        Self::render(result, None)
     }
 
     fn file_extension(&self) -> &str {

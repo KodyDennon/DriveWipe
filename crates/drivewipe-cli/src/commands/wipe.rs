@@ -7,7 +7,7 @@ use crossbeam_channel;
 use drivewipe_core::config::DriveWipeConfig;
 use drivewipe_core::drive::create_enumerator;
 use drivewipe_core::progress::ProgressEvent;
-use drivewipe_core::report::ReportGenerator;
+use drivewipe_core::report::data::WipeReport;
 use drivewipe_core::report::json::JsonReportGenerator;
 use drivewipe_core::resume::WipeState;
 use drivewipe_core::session::{CancellationToken, WipeSession};
@@ -16,6 +16,29 @@ use drivewipe_core::wipe::WipeMethodRegistry;
 
 use crate::confirm;
 use crate::progress::WipeProgressDisplay;
+
+/// The identity a drive was confirmed with, so a wipe started later (from the
+/// queue) only proceeds on that same physical drive.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExpectedDrive {
+    pub serial: String,
+    pub model: String,
+    pub capacity: u64,
+}
+
+impl ExpectedDrive {
+    pub fn of(drive: &DriveInfo) -> Self {
+        Self {
+            serial: drive.serial.trim().to_string(),
+            model: drive.model.trim().to_string(),
+            capacity: drive.capacity,
+        }
+    }
+
+    pub fn matches(&self, drive: &DriveInfo) -> bool {
+        !self.serial.is_empty() && *self == Self::of(drive)
+    }
+}
 
 /// Execute `drivewipe wipe`.
 #[allow(clippy::too_many_arguments)]
@@ -30,6 +53,7 @@ pub async fn run(
     verify_each_pass: bool,
     report_pdf: Option<&str>,
     dry_run: bool,
+    expected_drive: Option<&ExpectedDrive>,
 ) -> Result<()> {
     // ── Argument validation ─────────────────────────────────────────────
     if force && !yes_i_know {
@@ -59,6 +83,21 @@ pub async fn run(
         .with_context(|| format!("Failed to inspect device {device}"))?;
 
     // ── Safety checks ───────────────────────────────────────────────────
+    if let Some(expected) = expected_drive
+        && !expected.matches(&drive_info)
+    {
+        bail!(
+            "{device} is not the drive that was confirmed for this wipe (expected serial {:?}, \
+             model {:?}, {} bytes; found serial {:?}, model {:?}, {} bytes). Nothing was written.",
+            expected.serial,
+            expected.model,
+            expected.capacity,
+            drive_info.serial,
+            drive_info.model,
+            drive_info.capacity,
+        );
+    }
+
     if drive_info.is_boot_drive {
         bail!(
             "Refusing to wipe boot/system drive {}. \
@@ -101,6 +140,12 @@ pub async fn run(
             );
         }
     }
+
+    // A firmware method that cannot run here must refuse now, before the
+    // hidden-area sweep or marker setup writes anything to the drive.
+    method_ref
+        .firmware_preflight(&drive_info)
+        .map_err(|e| anyhow::anyhow!("{e}. Nothing was written to {device}."))?;
 
     // ── Confirmation ────────────────────────────────────────────────────
     if dry_run {
@@ -149,11 +194,10 @@ pub async fn run(
     // it saw at open time, so an HPA removed afterwards would leave the wipe
     // still covering only the smaller, visible region.
     let mut drive_info = drive_info;
-    let hidden_outcome = if is_firmware {
-        // Firmware erase covers the full native capacity itself.
-        Default::default()
-    } else {
+    let hidden_outcome = if drivewipe_core::hidden::sweep_needed(&drive_info, is_firmware) {
         drivewipe_core::hidden::prepare_for_wipe(&mut drive_info, config.remove_hidden_areas)
+    } else {
+        Default::default()
     };
 
     for note in &hidden_outcome.notes {
@@ -199,20 +243,36 @@ pub async fn run(
     };
 
     // ── Check for resumable state ───────────────────────────────────────
-    let resume_state =
-        WipeState::find_for_device_and_method(config.sessions_dir(), &drive_info.serial, method_id)
+    // Matched on serial, model and capacity together; a drive with no serial
+    // is never resumed onto.
+    let mut resume_state =
+        WipeState::find_for_drive_and_method(config.sessions_dir(), &drive_info, method_id)
             .ok()
             .flatten();
 
-    if let Some(ref state) = resume_state {
+    if let Some(state) = resume_state.take() {
         println!(
-            "{} Found resumable session {} (pass {}/{}, {:.1}% complete)",
+            "{} Found an interrupted session {} for this drive (pass {}/{}, {:.1}% written)",
             console::style("resume:").green().bold(),
             state.session_id,
             state.current_pass,
             state.total_passes,
-            (state.total_bytes_written as f64 / state.device_capacity as f64) * 100.0,
+            (state.total_bytes_written as f64 / state.device_capacity.max(1) as f64) * 100.0,
         );
+        let resume = force
+            || dialoguer::Confirm::new()
+                .with_prompt("Resume it? (No starts this wipe from the beginning)")
+                .default(true)
+                .interact()
+                .context("Failed to read resume choice")?;
+        if resume {
+            resume_state = Some(state);
+        } else if let Err(e) = state.cleanup(config.sessions_dir()) {
+            eprintln!(
+                "{} could not remove the old session state: {e}",
+                console::style("warning:").yellow().bold()
+            );
+        }
     }
 
     // ── Progress display ────────────────────────────────────────────────
@@ -247,11 +307,7 @@ pub async fn run(
     // Record what the hidden-area sweep did on the certificate: whether the
     // wipe covered the whole physical surface is exactly the sort of thing an
     // audit needs stated explicitly.
-    if !hidden_outcome.notes.is_empty() {
-        let mut notes = hidden_outcome.notes.clone();
-        notes.append(&mut wipe_result.warnings);
-        wipe_result.warnings = notes;
-    }
+    hidden_outcome.apply_to(&mut wipe_result);
 
     // Drop the sender so the display thread terminates.
     drop(progress_tx);
@@ -264,15 +320,26 @@ pub async fn run(
     print_wipe_summary(&wipe_result);
 
     // ── JSON report (auto or always) ────────────────────────────────────
-    if config.auto_report_json || wipe_result.outcome == WipeOutcome::Success {
+    // Every finished attempt is recorded, failures included: an audit needs
+    // to see the drive that did not wipe as much as the ones that did.
+    // The JSON and the PDF come from one signed report, so the certificate
+    // names the signature that the JSON carries.
+    let write_json = config.auto_report_json || wipe_result.outcome != WipeOutcome::Cancelled;
+    let report = if write_json || report_pdf.is_some() {
+        Some(
+            JsonReportGenerator::with_local_key()
+                .report(&wipe_result)
+                .context("Failed to sign the report")?,
+        )
+    } else {
+        None
+    };
+    if let (true, Some(report)) = (write_json, &report) {
         let report_dir = config.sessions_dir();
         std::fs::create_dir_all(report_dir).context("Failed to create report directory")?;
 
         let json_path = report_dir.join(format!("{}.json", wipe_result.session_id));
-        let generator = JsonReportGenerator;
-        let report_bytes = generator
-            .generate(&wipe_result)
-            .context("Failed to generate JSON report")?;
+        let report_bytes = report.to_json().context("Failed to generate JSON report")?;
 
         std::fs::write(&json_path, &report_bytes)
             .with_context(|| format!("Failed to write report to {}", json_path.display()))?;
@@ -285,8 +352,8 @@ pub async fn run(
     }
 
     // ── PDF report (optional) ───────────────────────────────────────────
-    if let Some(pdf_path) = report_pdf {
-        generate_pdf_report(&wipe_result, pdf_path)?;
+    if let (Some(pdf_path), Some(report)) = (report_pdf, &report) {
+        generate_pdf_report(report, pdf_path)?;
     }
 
     // ── Exit code ───────────────────────────────────────────────────────
@@ -359,6 +426,27 @@ fn print_wipe_summary(result: &WipeResult) {
         Some(false) => println!("  Verification: {}", console::style("FAILED").red().bold()),
         None => println!("  Verification: not performed"),
     }
+    if let Some(ref m) = result.verification_method {
+        println!("  Verified by: {m}");
+    }
+    let level = match result.sanitization_level {
+        SanitizationLevel::Purge => console::style(result.sanitization_level.to_string())
+            .green()
+            .bold(),
+        SanitizationLevel::Clear => console::style(result.sanitization_level.to_string()).green(),
+        SanitizationLevel::None => console::style(result.sanitization_level.to_string())
+            .red()
+            .bold(),
+    };
+    println!("  Level      : {level}");
+
+    if !result.notes.is_empty() {
+        println!();
+        println!("  Notes:");
+        for n in &result.notes {
+            println!("    - {n}");
+        }
+    }
 
     if !result.warnings.is_empty() {
         println!();
@@ -370,12 +458,11 @@ fn print_wipe_summary(result: &WipeResult) {
 }
 
 #[cfg(feature = "pdf-report")]
-fn generate_pdf_report(result: &WipeResult, pdf_path: &str) -> Result<()> {
+fn generate_pdf_report(report: &WipeReport, pdf_path: &str) -> Result<()> {
     use drivewipe_core::report::pdf::PdfReportGenerator;
 
-    let generator = PdfReportGenerator;
-    let pdf_bytes = generator
-        .generate(result)
+    let pdf_bytes = PdfReportGenerator
+        .certificate(report)
         .context("Failed to generate PDF report")?;
     std::fs::write(pdf_path, &pdf_bytes)
         .with_context(|| format!("Failed to write PDF report to {pdf_path}"))?;
@@ -387,7 +474,7 @@ fn generate_pdf_report(result: &WipeResult, pdf_path: &str) -> Result<()> {
 }
 
 #[cfg(not(feature = "pdf-report"))]
-fn generate_pdf_report(_result: &WipeResult, _pdf_path: &str) -> Result<()> {
+fn generate_pdf_report(_report: &WipeReport, _pdf_path: &str) -> Result<()> {
     bail!(
         "PDF report generation is not available. \
          Rebuild with the `pdf-report` feature enabled."

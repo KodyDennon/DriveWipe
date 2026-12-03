@@ -22,6 +22,13 @@ pub async fn clone_device_to_image(
     progress_tx: &Sender<ProgressEvent>,
     cancel_token: &CancellationToken,
 ) -> Result<CloneResult> {
+    // Checked before the image file is created, so a refused request leaves
+    // nothing behind.
+    if config.encrypt && config.password.is_none() {
+        return Err(DriveWipeError::Encryption(
+            "Encryption was requested but no password was provided".to_string(),
+        ));
+    }
     let session_id = Uuid::new_v4();
     let source_capacity = source.capacity();
     let started_at = Utc::now();
@@ -42,8 +49,10 @@ pub async fn clone_device_to_image(
     let block_size = config.block_size;
     let chunk_count = source_capacity.div_ceil(block_size as u64);
 
-    // Encryption setup
-    let use_encryption = config.encrypt && config.password.is_some();
+    // Encryption setup. Asking for encryption without a password is an
+    // error: falling back to a plaintext image would leave the user believing
+    // their image is encrypted.
+    let use_encryption = config.encrypt;
     let (enc_key, mut enc_nonce, enc_salt_hex, enc_nonce_hex) = if use_encryption {
         let password = config.password.as_ref().ok_or_else(|| {
             DriveWipeError::Encryption("Encryption enabled but no password provided".to_string())
@@ -226,7 +235,8 @@ pub async fn restore_image_to_device(
     let (dec_key, mut dec_nonce) = if header.encrypted {
         let password = config.password.as_ref().ok_or_else(|| {
             DriveWipeError::Encryption(
-                "Image is encrypted but no password was provided".to_string(),
+                "Image is encrypted but no password was provided (pass --encrypt to be asked for it)"
+                    .to_string(),
             )
         })?;
         let salt_hex = header.encryption_salt.as_ref().ok_or_else(|| {
@@ -240,8 +250,12 @@ pub async fn restore_image_to_device(
         let nonce_vec = hex::decode(nonce_hex)
             .map_err(|e| DriveWipeError::Encryption(format!("Invalid nonce hex: {e}")))?;
         let key = crate::crypto::encrypt::derive_key(password.as_bytes(), &salt, 100_000);
-        let mut nonce = [0u8; 16];
-        nonce.copy_from_slice(&nonce_vec);
+        let nonce = <[u8; 16]>::try_from(nonce_vec.as_slice()).map_err(|_| {
+            DriveWipeError::Encryption(format!(
+                "Encrypted image nonce is {} bytes, expected 16",
+                nonce_vec.len()
+            ))
+        })?;
         (Some(key), Some(nonce))
     } else {
         (None, None)

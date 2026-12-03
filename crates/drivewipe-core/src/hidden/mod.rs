@@ -50,6 +50,30 @@ impl HiddenAreaOutcome {
     pub fn bytes_recovered(&self) -> u64 {
         self.capacity_after.saturating_sub(self.capacity_before)
     }
+
+    /// Fold this sweep into a finished wipe's result: its notes go on the
+    /// report, and a hidden area that stayed hidden means no sanitization
+    /// level can be claimed for the device.
+    pub fn apply_to(&self, result: &mut crate::types::WipeResult) {
+        let mut notes = self.notes.clone();
+        notes.append(&mut result.notes);
+        result.notes = notes;
+        if self.has_unremoved_area() {
+            result.mark_incomplete(
+                "A hidden area (HPA/DCO) could not be removed, so sectors beyond the visible \
+                 capacity were not sanitized",
+            );
+        }
+    }
+}
+
+/// Whether a hidden-area sweep belongs before this wipe.
+///
+/// Software passes only reach the visible capacity, so they always need it.
+/// NVMe has no HPA/DCO. ATA Secure Erase is not guaranteed to cover an HPA,
+/// so SATA drives get the sweep before a firmware erase too.
+pub fn sweep_needed(drive: &DriveInfo, is_firmware: bool) -> bool {
+    !is_firmware || drive.transport == crate::types::Transport::Sata
 }
 
 /// Clear hidden areas on `drive` and update its capacity to match.

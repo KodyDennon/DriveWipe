@@ -1,4 +1,6 @@
+#[cfg(feature = "drive-tools")]
 pub mod clone_progress;
+#[cfg(feature = "drive-tools")]
 pub mod clone_setup;
 pub mod confirm_dialog;
 pub mod drive_list;
@@ -11,6 +13,7 @@ pub mod info_panel;
 pub mod log_viewer;
 pub mod main_menu;
 pub mod method_select;
+#[cfg(feature = "drive-tools")]
 pub mod partition_screen;
 pub mod settings_screen;
 pub mod wipe_dashboard;
@@ -113,8 +116,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         AppScreen::Error(msg) => draw_error(frame, &msg.clone()),
         AppScreen::Help => help::draw(frame, app),
         AppScreen::DriveHealth | AppScreen::HealthComparison => health_screen::draw(frame, app),
+        #[cfg(feature = "drive-tools")]
         AppScreen::CloneSetup => clone_setup::draw(frame, app),
+        #[cfg(feature = "drive-tools")]
         AppScreen::CloneProgress => clone_progress::draw(frame, app),
+        #[cfg(feature = "drive-tools")]
         AppScreen::PartitionManager => partition_screen::draw(frame, app),
         AppScreen::ForensicAnalysis => forensic_screen::draw(frame, app),
         AppScreen::Settings => settings_screen::draw(frame, app),

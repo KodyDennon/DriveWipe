@@ -217,6 +217,33 @@ impl fmt::Display for WipeOutcome {
     }
 }
 
+/// NIST SP 800-88 / IEEE 2883 sanitization level a completed, verified wipe
+/// reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SanitizationLevel {
+    /// No level can be claimed: the wipe failed, was not verified, or left
+    /// data the host could not reach (for example an unremoved hidden area).
+    #[default]
+    None,
+    /// Protects against simple, non-invasive recovery (host overwrite of all
+    /// addressable locations, or an equivalent device command).
+    Clear,
+    /// Protects against laboratory recovery (device sanitize, cryptographic
+    /// erase, or an ATA Secure Erase on a hard disk).
+    Purge,
+}
+
+impl fmt::Display for SanitizationLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "None (no NIST SP 800-88 level reached)"),
+            Self::Clear => write!(f, "Clear (NIST SP 800-88)"),
+            Self::Purge => write!(f, "Purge (NIST SP 800-88)"),
+        }
+    }
+}
+
 /// Complete result of a wipe session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WipeResult {
@@ -239,6 +266,35 @@ pub struct WipeResult {
     pub operator: Option<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
+    /// Sanitization level reached. Only set when the wipe completed and its
+    /// verification passed.
+    #[serde(default)]
+    pub sanitization_level: SanitizationLevel,
+    /// How the result was verified (e.g. full read-back, marker sampling).
+    #[serde(default)]
+    pub verification_method: Option<String>,
+    /// Informational notes (controller commands used, TRIM issued, ...).
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Version of DriveWipe that performed the wipe.
+    #[serde(default)]
+    pub tool_version: String,
+    /// Media type of the wiped device.
+    #[serde(default)]
+    pub device_type: Option<DriveType>,
+}
+
+impl WipeResult {
+    /// Record that part of the device could not be sanitized (for example a
+    /// hidden area that could not be removed). The addressable surface may be
+    /// clean, but no sanitization level can be claimed for the device.
+    pub fn mark_incomplete(&mut self, reason: impl Into<String>) {
+        self.warnings.push(reason.into());
+        self.sanitization_level = SanitizationLevel::None;
+        if self.outcome == WipeOutcome::Success {
+            self.outcome = WipeOutcome::SuccessWithWarnings;
+        }
+    }
 }
 
 /// Format a byte count into a human-readable string using decimal (SI) units

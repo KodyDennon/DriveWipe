@@ -1,3 +1,5 @@
+#![cfg(feature = "drive-tools")]
+
 use drivewipe_core::crypto::encrypt::*;
 
 #[test]

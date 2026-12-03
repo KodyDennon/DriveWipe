@@ -154,6 +154,32 @@ async fn build_drive_info(name: &str, dev_path: &Path) -> Result<DriveInfo> {
     // Partition count: count subdirectories matching <name>N or <name>pN.
     let partition_count = count_partitions(name).await;
 
+    // ATA security state comes from IDENTIFY DEVICE. It needs root; without
+    // it the drive is reported as not supporting ATA Secure Erase, which is
+    // true for this process.
+    let ata_security = if transport == Transport::Sata {
+        let path = dev_path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::wipe::firmware::ata::query_security(&path))
+            .await
+            .ok()
+            .flatten()
+            .map_or(AtaSecurityState::NotSupported, |s| s.state())
+    } else {
+        AtaSecurityState::NotSupported
+    };
+
+    // Self-encrypting drive detection via TCG Level 0 Discovery (sed-opal).
+    let is_sed = if matches!(transport, Transport::Sata | Transport::Nvme) {
+        let path = dev_path.to_path_buf();
+        tokio::task::spawn_blocking(move || crate::wipe::crypto_erase::discover(&path))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|d| d.is_opal_sed())
+    } else {
+        false
+    };
+
     Ok(DriveInfo {
         path: dev_path.to_path_buf(),
         model,
@@ -166,10 +192,10 @@ async fn build_drive_info(name: &str, dev_path: &Path) -> Result<DriveInfo> {
         transport,
         is_boot_drive,
         is_removable,
-        ata_security: AtaSecurityState::NotSupported, // Requires ATA passthrough to detect.
+        ata_security,
         hidden_areas: HiddenAreaInfo::default(),
         supports_trim,
-        is_sed: false,         // Requires TCG/OPAL query.
+        is_sed,
         smart_healthy: None,   // Requires smartctl or ATA passthrough.
         partition_table: None, // Requires reading MBR/GPT header.
         partition_count,

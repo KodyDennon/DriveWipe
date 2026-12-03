@@ -4,6 +4,7 @@ pub mod crypto_erase;
 pub mod custom;
 pub mod drivewipe_secure;
 pub mod firmware;
+pub mod nist_purge;
 pub mod patterns;
 pub mod software;
 
@@ -17,7 +18,34 @@ use self::custom::CustomWipeMethod;
 use self::firmware::FirmwareWipe;
 use crate::error::Result;
 use crate::progress::ProgressEvent;
-use crate::types::DriveInfo;
+use crate::types::{DriveInfo, SanitizationLevel};
+
+/// What a stage around the overwrite passes (or a firmware erase) reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StageReport {
+    /// Informational notes for the report (what ran, what it reached).
+    pub notes: Vec<String>,
+    /// Problems worth surfacing; these make the outcome "with warnings".
+    pub warnings: Vec<String>,
+    /// Level reached by a controller command that completed in this stage.
+    pub firmware_level: Option<SanitizationLevel>,
+}
+
+impl StageReport {
+    pub fn note(msg: impl Into<String>) -> Self {
+        Self {
+            notes: vec![msg.into()],
+            ..Self::default()
+        }
+    }
+
+    pub fn warning(msg: impl Into<String>) -> Self {
+        Self {
+            warnings: vec![msg.into()],
+            ..Self::default()
+        }
+    }
+}
 
 // ── WipeMethod trait ─────────────────────────────────────────────────────────
 
@@ -54,17 +82,31 @@ pub trait WipeMethod: Send + Sync {
         false
     }
 
+    /// The NIST SP 800-88 level this method reaches on `drive` when it
+    /// completes and its verification passes. Host overwrites reach Clear;
+    /// device sanitize commands override this.
+    fn sanitization_level(&self, _drive: &DriveInfo) -> SanitizationLevel {
+        SanitizationLevel::Clear
+    }
+
+    /// Check that a firmware method can run on `drive`, before anything is
+    /// written to it. Marker verification writes to the drive ahead of the
+    /// erase, so a method that is going to refuse must refuse first.
+    fn firmware_preflight(&self, _drive: &DriveInfo) -> Result<()> {
+        Ok(())
+    }
+
     /// Execute a firmware-level erase, if this method is firmware-backed.
     ///
     /// Software methods return `None` (the default). Firmware methods return
-    /// `Some(Ok(()))` on success or `Some(Err(...))` on failure, causing
+    /// `Some(Ok(report))` on success or `Some(Err(...))` on failure, causing
     /// [`WipeSession::execute()`](crate::session::WipeSession::execute) to skip the software write loop entirely.
     async fn execute_firmware(
         &self,
         _drive: &DriveInfo,
         _session_id: Uuid,
         _progress_tx: &Sender<ProgressEvent>,
-    ) -> Option<Result<()>> {
+    ) -> Option<Result<StageReport>> {
         None
     }
 
@@ -72,15 +114,16 @@ pub trait WipeMethod: Send + Sync {
     ///
     /// Used by hybrid methods to reach storage the host cannot address, such as
     /// a controller-level sanitize over spare and overprovisioned blocks.
-    /// Returns notes for the wipe report. Failures are advisory: an unsupported
-    /// command must degrade to a warning, never fail the wipe.
+    /// Failures are advisory: an unsupported command degrades to a warning and
+    /// the overwrite passes still carry the wipe. A controller command that
+    /// completes reports its level in [`StageReport::firmware_level`].
     async fn before_passes(
         &self,
         _drive: &DriveInfo,
         _session_id: Uuid,
         _progress_tx: &Sender<ProgressEvent>,
-    ) -> Vec<String> {
-        Vec::new()
+    ) -> StageReport {
+        StageReport::default()
     }
 
     /// Best-effort work performed after the overwrite passes, before
@@ -93,8 +136,8 @@ pub trait WipeMethod: Send + Sync {
         _drive: &DriveInfo,
         _session_id: Uuid,
         _progress_tx: &Sender<ProgressEvent>,
-    ) -> Vec<String> {
-        Vec::new()
+    ) -> StageReport {
+        StageReport::default()
     }
 }
 
@@ -147,12 +190,26 @@ impl WipeMethod for FirmwareMethodAdapter {
         Box::new(patterns::ZeroFill)
     }
 
+    /// The session verifies every firmware erase by marker sampling.
     fn includes_verification(&self) -> bool {
-        false
+        true
     }
 
     fn is_firmware(&self) -> bool {
         true
+    }
+
+    fn sanitization_level(&self, drive: &DriveInfo) -> SanitizationLevel {
+        self.inner.sanitization_level(drive)
+    }
+
+    fn firmware_preflight(&self, drive: &DriveInfo) -> Result<()> {
+        if !self.inner.is_supported(drive) {
+            return Err(crate::error::DriveWipeError::FirmwareNotSupported {
+                reason: self.inner.unsupported_reason(drive),
+            });
+        }
+        self.inner.probe(drive)
     }
 
     async fn execute_firmware(
@@ -160,8 +217,19 @@ impl WipeMethod for FirmwareMethodAdapter {
         drive: &DriveInfo,
         session_id: Uuid,
         progress_tx: &Sender<ProgressEvent>,
-    ) -> Option<Result<()>> {
-        Some(self.inner.execute(drive, session_id, progress_tx).await)
+    ) -> Option<Result<StageReport>> {
+        let name = self.inner.name().to_string();
+        let level = self.inner.sanitization_level(drive);
+        Some(
+            self.inner
+                .execute(drive, session_id, progress_tx)
+                .await
+                .map(|()| StageReport {
+                    notes: vec![format!("{name} completed")],
+                    warnings: vec![],
+                    firmware_level: Some(level),
+                }),
+        )
     }
 }
 
@@ -184,6 +252,7 @@ impl WipeMethodRegistry {
         };
         registry.register_firmware_methods();
         registry.register_drivewipe_secure_methods();
+        registry.register(Box::new(nist_purge::Nist80088PurgeMethod));
         registry
     }
 

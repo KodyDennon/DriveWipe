@@ -6,7 +6,7 @@
 //!
 //! ## Key Features
 //!
-//! - **Sanitization**: Implements 27 wipe methods compliant with NIST SP 800-88 and IEEE 2883.
+//! - **Sanitization**: Implements 27 wipe methods; every result records the NIST SP 800-88 level it verifiably reached.
 //! - **Dual-Layer I/O**: High-performance software overwrites combined with firmware-level erase commands.
 //! - **Safety First**: Integrated boot drive detection, multi-step confirmation logic, and hardware warnings.
 //! - **Extensible Architecture**: Trait-based design for I/O, patterns, and wipe methods.
@@ -30,6 +30,7 @@
 #![allow(clippy::unnecessary_cast, clippy::useless_conversion)]
 
 pub mod audit;
+#[cfg(feature = "drive-tools")]
 pub mod clone;
 pub mod config;
 pub mod crypto;

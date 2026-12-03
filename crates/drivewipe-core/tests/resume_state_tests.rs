@@ -96,18 +96,96 @@ fn find_incomplete_finds_state_files() {
     assert_eq!(results.len(), 2);
 }
 
+fn drive(serial: &str, model: &str, capacity: u64) -> drivewipe_core::types::DriveInfo {
+    use drivewipe_core::types::*;
+    DriveInfo {
+        path: PathBuf::from("/dev/sda"),
+        model: model.to_string(),
+        serial: serial.to_string(),
+        firmware_rev: "1".to_string(),
+        capacity,
+        block_size: 512,
+        physical_block_size: None,
+        drive_type: DriveType::Hdd,
+        transport: Transport::Sata,
+        is_boot_drive: false,
+        is_removable: false,
+        ata_security: AtaSecurityState::NotSupported,
+        hidden_areas: HiddenAreaInfo::default(),
+        supports_trim: false,
+        is_sed: false,
+        smart_healthy: None,
+        partition_table: None,
+        partition_count: 0,
+    }
+}
+
 #[test]
-fn find_for_device() {
+fn find_for_drive_requires_full_identity() {
     let dir = tempfile::tempdir().unwrap();
     let state = make_state();
     state.save(dir.path()).unwrap();
 
-    let found = WipeState::find_for_device(dir.path(), "SERIAL-001").unwrap();
-    assert!(found.is_some());
+    let same = drive("SERIAL-001", "Model X", 500_000_000_000);
+    let found = WipeState::find_for_drive(dir.path(), &same).unwrap();
     assert_eq!(found.unwrap().device_serial, "SERIAL-001");
 
-    let not_found = WipeState::find_for_device(dir.path(), "SERIAL-999").unwrap();
-    assert!(not_found.is_none());
+    for other in [
+        drive("SERIAL-999", "Model X", 500_000_000_000),
+        drive("SERIAL-001", "Model Y", 500_000_000_000),
+        drive("SERIAL-001", "Model X", 1_000_000_000_000),
+    ] {
+        assert!(
+            WipeState::find_for_drive(dir.path(), &other)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn empty_serial_never_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = WipeState::new(
+        Uuid::new_v4(),
+        PathBuf::from("/dev/sdb"),
+        String::new(),
+        "USB Bridge".to_string(),
+        64_000_000_000,
+        "zero".to_string(),
+        1,
+        false,
+    );
+    state.save(dir.path()).unwrap();
+
+    let d = drive("", "USB Bridge", 64_000_000_000);
+    assert!(!state.matches_drive(&d));
+    assert!(
+        WipeState::find_for_drive_and_method(dir.path(), &d, "zero")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn state_files_from_older_versions_still_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = make_state();
+    let mut json: serde_json::Value = serde_json::to_value(&state).unwrap();
+    for key in [
+        "pass_seed",
+        "pre_passes_done",
+        "firmware_level",
+        "stage_notes",
+        "stage_warnings",
+    ] {
+        json.as_object_mut().unwrap().remove(key);
+    }
+    let path = dir.path().join("old.state");
+    std::fs::write(&path, json.to_string()).unwrap();
+    let loaded = WipeState::load(&path).unwrap();
+    assert!(loaded.pass_seed.is_none());
+    assert!(!loaded.pre_passes_done);
 }
 
 #[test]

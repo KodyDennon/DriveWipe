@@ -149,7 +149,18 @@ fn gutmann_pass_5_is_0x55() {
 #[test]
 fn all_software_methods_returns_expected_count() {
     let methods = all_software_methods();
-    assert_eq!(methods.len(), 15);
+    // NIST SP 800-88 Purge is not a host overwrite; it lives with the
+    // firmware methods.
+    assert_eq!(methods.len(), 14);
+    assert!(methods.iter().all(|m| m.id() != "nist-800-88-purge"));
+}
+
+#[test]
+fn nist_800_88_purge_is_a_device_sanitize_not_an_overwrite() {
+    let reg = drivewipe_core::wipe::WipeMethodRegistry::new();
+    let m = reg.get("nist-800-88-purge").expect("registered");
+    assert!(m.is_firmware());
+    assert!(m.includes_verification());
 }
 
 #[test]
@@ -169,7 +180,8 @@ fn standards_that_mandate_verification_declare_it() {
         "navso-p-5239-26",
         "vsitr",
     ];
-    let methods = all_software_methods();
+    let registry = drivewipe_core::wipe::WipeMethodRegistry::new();
+    let methods = registry.list();
     for id in mandated {
         let m = methods
             .iter()

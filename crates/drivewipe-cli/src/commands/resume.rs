@@ -117,7 +117,39 @@ async fn resume_session(
         state.device_path.display(),
     );
 
-    execute_resumed_session(config, cancel_token, state).await
+    let drive = find_attached_drive(&state).await?;
+    execute_resumed_session(config, cancel_token, state, drive).await
+}
+
+/// Locate the drive a saved session belongs to among the attached drives.
+///
+/// Device names are not stable across reboots or re-plugging (`/dev/sdb` can
+/// come back as `/dev/sdc`), so the drive is found by serial, model and
+/// capacity together and resumed at its current path.
+async fn find_attached_drive(state: &WipeState) -> Result<DriveInfo> {
+    let drives = create_enumerator()
+        .enumerate()
+        .await
+        .context("Failed to enumerate drives")?;
+    let mut matching = drives.into_iter().filter(|d| state.matches_drive(d));
+    let Some(drive) = matching.next() else {
+        bail!(
+            "The drive for session {} (serial {:?}, model {:?}) is not attached, or it \
+             reports no serial number. Sessions are only resumed onto the exact drive they \
+             started on.",
+            state.session_id,
+            state.device_serial,
+            state.device_model,
+        );
+    };
+    if matching.next().is_some() {
+        bail!(
+            "More than one attached drive matches session {}; refusing to guess which to \
+             resume onto.",
+            state.session_id
+        );
+    }
+    Ok(drive)
 }
 
 /// Auto-resume: scan for incomplete sessions, match by device serial, and
@@ -140,18 +172,20 @@ async fn auto_resume(
 
     let mut matched = Vec::new();
     for state in &states {
-        // Try to match the saved device serial with a currently attached drive.
-        let drive_present = current_drives
+        // Exactly one attached drive must match serial, model and capacity.
+        let candidates: Vec<&DriveInfo> = current_drives
             .iter()
-            .any(|d| d.serial == state.device_serial);
+            .filter(|d| state.matches_drive(d))
+            .collect();
 
-        if drive_present {
-            matched.push(state.clone());
+        if let [drive] = candidates.as_slice() {
+            matched.push((state.clone(), (*drive).clone()));
         } else {
             println!(
-                "  {} Session {} -- device serial {} not currently attached, skipping.",
+                "  {} Session {} -- {} attached drive(s) match serial {:?}, skipping.",
                 console::style("skip:").dim(),
                 state.session_id,
+                candidates.len(),
                 state.device_serial,
             );
         }
@@ -168,7 +202,7 @@ async fn auto_resume(
         matched.len(),
     );
 
-    for state in matched {
+    for (state, drive) in matched {
         if cancel_token.is_cancelled() {
             println!("Auto-resume cancelled by user.");
             return Ok(());
@@ -183,13 +217,13 @@ async fn auto_resume(
         println!(
             "  Resuming session {} ({}, pass {}/{}, {:.1}% complete)...",
             state.session_id,
-            state.device_path.display(),
+            drive.path.display(),
             state.current_pass,
             state.total_passes,
             pct,
         );
 
-        match execute_resumed_session(config, cancel_token, state).await {
+        match execute_resumed_session(config, cancel_token, state, drive).await {
             Ok(()) => {
                 println!(
                     "  {} Session completed successfully.\n",
@@ -213,23 +247,27 @@ async fn execute_resumed_session(
     config: &DriveWipeConfig,
     cancel_token: &Arc<CancellationToken>,
     state: WipeState,
+    drive_info: DriveInfo,
 ) -> Result<()> {
-    let device_path = &state.device_path;
+    let device_path = &drive_info.path.clone();
 
-    // Re-inspect the device.
-    let enumerator = create_enumerator();
-    let drive_info = enumerator
-        .inspect(device_path)
-        .await
-        .with_context(|| format!("Failed to inspect device {}", device_path.display()))?;
-
-    // Validate serial matches.
-    if drive_info.serial != state.device_serial {
+    // The caller found this drive by identity; check again right before
+    // writing, in case it changed in between.
+    if !state.matches_drive(&drive_info) {
         bail!(
-            "Device serial mismatch: expected {}, found {}. \
-             The drive may have been swapped.",
+            "{} is no longer the drive session {} started on (expected serial {:?}, model \
+             {:?}, {} bytes).",
+            device_path.display(),
+            state.session_id,
             state.device_serial,
-            drive_info.serial,
+            state.device_model,
+            state.device_capacity,
+        );
+    }
+    if drive_info.is_boot_drive {
+        bail!(
+            "Refusing to resume a wipe on boot/system drive {}.",
+            device_path.display()
         );
     }
 
@@ -309,7 +347,7 @@ async fn execute_resumed_session(
     std::fs::create_dir_all(report_dir).context("Failed to create report directory")?;
 
     let json_path = report_dir.join(format!("{}.json", wipe_result.session_id));
-    let generator = drivewipe_core::report::json::JsonReportGenerator;
+    let generator = drivewipe_core::report::json::JsonReportGenerator::with_local_key();
     let report_bytes = drivewipe_core::report::ReportGenerator::generate(&generator, &wipe_result)
         .context("Failed to generate JSON report")?;
     std::fs::write(&json_path, &report_bytes)

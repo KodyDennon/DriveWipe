@@ -20,7 +20,9 @@ pub enum Screen {
     Confirm,
     WipeProgress,
     Health,
+    #[cfg(feature = "drive-tools")]
     Clone,
+    #[cfg(feature = "drive-tools")]
     Partition,
     Forensic,
     Settings,
@@ -55,14 +57,21 @@ pub enum Message {
     HealthLoaded(Result<Vec<String>, String>),
 
     // Clone
+    #[cfg(feature = "drive-tools")]
     SelectCloneDrive(usize),
+    #[cfg(feature = "drive-tools")]
     CloneConfirmInput(String),
+    #[cfg(feature = "drive-tools")]
     StartClone,
+    #[cfg(feature = "drive-tools")]
     CancelClone,
+    #[cfg(feature = "drive-tools")]
     CloneEvent(drivewipe_core::progress::ProgressEvent),
 
     // Partition
+    #[cfg(feature = "drive-tools")]
     ViewPartitions(usize),
+    #[cfg(feature = "drive-tools")]
     PartitionsLoaded(Result<Vec<String>, String>),
 
     // Forensic
@@ -108,14 +117,21 @@ struct DriveWipeApp {
     health_loading: bool,
 
     // Clone
+    #[cfg(feature = "drive-tools")]
     clone_source: Option<usize>,
+    #[cfg(feature = "drive-tools")]
     clone_target: Option<usize>,
+    #[cfg(feature = "drive-tools")]
     clone_mode: String,
+    #[cfg(feature = "drive-tools")]
     clone_confirm_text: String,
+    #[cfg(feature = "drive-tools")]
     clone_cancel_token: std::sync::Arc<drivewipe_core::session::CancellationToken>,
 
     // Partition
+    #[cfg(feature = "drive-tools")]
     partition_info: Vec<String>,
+    #[cfg(feature = "drive-tools")]
     partition_loading: bool,
 
     // Forensic
@@ -125,9 +141,13 @@ struct DriveWipeApp {
     forensic_loading: bool,
 
     // Clone progress
+    #[cfg(feature = "drive-tools")]
     clone_running: bool,
+    #[cfg(feature = "drive-tools")]
     clone_progress: f32,
+    #[cfg(feature = "drive-tools")]
     clone_throughput: String,
+    #[cfg(feature = "drive-tools")]
     clone_complete: bool,
 
     // Settings
@@ -176,22 +196,33 @@ impl Default for DriveWipeApp {
             cancel_token: std::sync::Arc::new(drivewipe_core::session::CancellationToken::new()),
             health_info: Vec::new(),
             health_loading: false,
+            #[cfg(feature = "drive-tools")]
             clone_source: None,
+            #[cfg(feature = "drive-tools")]
             clone_target: None,
+            #[cfg(feature = "drive-tools")]
             clone_mode: "Block".into(),
+            #[cfg(feature = "drive-tools")]
             clone_confirm_text: String::new(),
+            #[cfg(feature = "drive-tools")]
             clone_cancel_token: std::sync::Arc::new(
                 drivewipe_core::session::CancellationToken::new(),
             ),
+            #[cfg(feature = "drive-tools")]
             partition_info: Vec::new(),
+            #[cfg(feature = "drive-tools")]
             partition_loading: false,
             forensic_results: Vec::new(),
             forensic_running: false,
             forensic_progress: 0.0,
             forensic_loading: false,
+            #[cfg(feature = "drive-tools")]
             clone_running: false,
+            #[cfg(feature = "drive-tools")]
             clone_progress: 0.0,
+            #[cfg(feature = "drive-tools")]
             clone_throughput: String::new(),
+            #[cfg(feature = "drive-tools")]
             clone_complete: false,
             setting_auto_report: false,
             setting_notifications: true,
@@ -222,7 +253,9 @@ impl DriveWipeApp {
             Screen::Confirm => "DriveWipe - Confirm".into(),
             Screen::WipeProgress => "DriveWipe - Wiping".into(),
             Screen::Health => "DriveWipe - Drive Health".into(),
+            #[cfg(feature = "drive-tools")]
             Screen::Clone => "DriveWipe - Drive Clone".into(),
+            #[cfg(feature = "drive-tools")]
             Screen::Partition => "DriveWipe - Partition Manager".into(),
             Screen::Forensic => "DriveWipe - Forensic Analysis".into(),
             Screen::Settings => "DriveWipe - Settings".into(),
@@ -426,24 +459,44 @@ impl DriveWipeApp {
                                         ..Default::default()
                                     };
 
+                                    // Refuse a firmware method that cannot run
+                                    // before anything is written to the drive.
+                                    if let Err(e) = method.firmware_preflight(&drive_info) {
+                                        let _ = tx.send(
+                                            drivewipe_core::progress::ProgressEvent::Error {
+                                                session_id: error_id,
+                                                message: format!(
+                                                    "{e}. Nothing was written to {path_str}."
+                                                ),
+                                            },
+                                        );
+                                        continue;
+                                    }
+
                                     // Clear HPA/DCO before opening the device, so the
                                     // wipe covers the hidden sectors.
                                     let mut drive_info = drive_info;
-                                    if !method.is_firmware() {
-                                        let outcome = drivewipe_core::hidden::prepare_for_wipe(
+                                    let hidden_outcome = if drivewipe_core::hidden::sweep_needed(
+                                        &drive_info,
+                                        method.is_firmware(),
+                                    ) {
+                                        drivewipe_core::hidden::prepare_for_wipe(
                                             &mut drive_info,
                                             wipe_config.remove_hidden_areas,
+                                        )
+                                    } else {
+                                        Default::default()
+                                    };
+                                    for note in &hidden_outcome.notes {
+                                        let _ = tx.send(
+                                            drivewipe_core::progress::ProgressEvent::Warning {
+                                                session_id: error_id,
+                                                message: note.clone(),
+                                            },
                                         );
-                                        for note in outcome.notes {
-                                            let _ = tx.send(
-                                                drivewipe_core::progress::ProgressEvent::Warning {
-                                                    session_id: error_id,
-                                                    message: note,
-                                                },
-                                            );
-                                        }
                                     }
 
+                                    let sessions_dir = wipe_config.sessions_dir().clone();
                                     let session = drivewipe_core::session::WipeSession::new(
                                         drive_info,
                                         method,
@@ -467,9 +520,39 @@ impl DriveWipeApp {
                                             }
                                         };
 
-                                    let _ = session
+                                    match session
                                         .execute(device.as_mut(), &tx, &cancel_token, None)
-                                        .await;
+                                        .await
+                                    {
+                                        Ok(mut result) => {
+                                            hidden_outcome.apply_to(&mut result);
+                                            let _ = tx.send(
+                                                drivewipe_core::progress::ProgressEvent::Warning {
+                                                    session_id: result.session_id,
+                                                    message: format!(
+                                                        "{}: {} — sanitization level {}",
+                                                        path_str,
+                                                        result.outcome,
+                                                        result.sanitization_level
+                                                    ),
+                                                },
+                                            );
+                                            if auto_report {
+                                                save_json_report(&sessions_dir, &result);
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(
+                                                drivewipe_core::progress::ProgressEvent::Error {
+                                                    session_id: error_id,
+                                                    message: format!(
+                                                        "Wipe of {} failed: {}",
+                                                        path_str, e
+                                                    ),
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                             },
                         ),
@@ -549,6 +632,7 @@ impl DriveWipeApp {
             }
 
             // Clone
+            #[cfg(feature = "drive-tools")]
             Message::SelectCloneDrive(i) => {
                 if self.clone_source.is_none() {
                     self.clone_source = Some(i);
@@ -561,15 +645,18 @@ impl DriveWipeApp {
                 }
                 IcedTask::none()
             }
+            #[cfg(feature = "drive-tools")]
             Message::CloneConfirmInput(val) => {
                 self.clone_confirm_text = val;
                 IcedTask::none()
             }
+            #[cfg(feature = "drive-tools")]
             Message::CancelClone => {
                 self.clone_cancel_token.cancel();
                 self.clone_running = false;
                 IcedTask::none()
             }
+            #[cfg(feature = "drive-tools")]
             Message::StartClone => {
                 if self.clone_confirm_text.trim() != "YES" {
                     self.status_message = Some("Type YES to confirm clone operation".to_string());
@@ -641,6 +728,7 @@ impl DriveWipeApp {
                 }
                 IcedTask::none()
             }
+            #[cfg(feature = "drive-tools")]
             Message::CloneEvent(event) => {
                 use drivewipe_core::progress::ProgressEvent;
                 match event {
@@ -666,6 +754,7 @@ impl DriveWipeApp {
             }
 
             // Partition
+            #[cfg(feature = "drive-tools")]
             Message::ViewPartitions(i) => {
                 self.partition_info.clear();
                 self.partition_loading = true;
@@ -700,6 +789,7 @@ impl DriveWipeApp {
                 }
                 IcedTask::none()
             }
+            #[cfg(feature = "drive-tools")]
             Message::PartitionsLoaded(result) => {
                 self.partition_loading = false;
                 match result {
@@ -812,10 +902,8 @@ impl DriveWipeApp {
                         bytes_scanned,
                         total_bytes,
                         ..
-                    } => {
-                        if total_bytes > 0 {
-                            self.forensic_progress = bytes_scanned as f32 / total_bytes as f32;
-                        }
+                    } if total_bytes > 0 => {
+                        self.forensic_progress = bytes_scanned as f32 / total_bytes as f32;
                     }
                     ProgressEvent::ForensicScanCompleted { .. } => {
                         self.forensic_running = false;
@@ -889,6 +977,7 @@ impl DriveWipeApp {
             Screen::Health => {
                 screens::health::view(&self.drives, &self.health_info, self.health_loading)
             }
+            #[cfg(feature = "drive-tools")]
             Screen::Clone => screens::clone::view(&screens::clone::CloneViewState {
                 drives: &self.drives,
                 source: self.clone_source,
@@ -900,6 +989,7 @@ impl DriveWipeApp {
                 complete: self.clone_complete,
                 confirm_text: &self.clone_confirm_text,
             }),
+            #[cfg(feature = "drive-tools")]
             Screen::Partition => {
                 screens::partition::view(&self.drives, &self.partition_info, self.partition_loading)
             }
@@ -929,14 +1019,19 @@ impl DriveWipeApp {
             .size(theme::FONT_SIZE_SM)
             .color(theme::TEXT_MUTED);
 
-        let menu_items: Vec<(&str, Screen, iced::Color)> = vec![
+        let mut menu_items: Vec<(&str, Screen, iced::Color)> = vec![
             ("Secure Wipe", Screen::DriveSelect, theme::DANGER),
             ("Drive Health", Screen::Health, theme::STATUS_HEALTHY),
+        ];
+        #[cfg(feature = "drive-tools")]
+        menu_items.extend([
             ("Drive Clone", Screen::Clone, theme::STATUS_INFO),
             ("Partition Manager", Screen::Partition, theme::SECONDARY),
+        ]);
+        menu_items.extend([
             ("Forensic Analysis", Screen::Forensic, theme::STATUS_WARNING),
             ("Settings", Screen::Settings, theme::TEXT_SECONDARY),
-        ];
+        ]);
 
         let mut menu_col = column![].spacing(theme::SPACING_MD);
         for (label, screen, color) in menu_items {
@@ -974,6 +1069,24 @@ impl DriveWipeApp {
 
     fn subscription(&self) -> iced::Subscription<Message> {
         iced::Subscription::none()
+    }
+}
+
+/// Write a wipe's JSON report next to the session state files.
+fn save_json_report(dir: &std::path::Path, result: &drivewipe_core::types::WipeResult) {
+    use drivewipe_core::report::ReportGenerator;
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("Failed to create report directory {}: {e}", dir.display());
+        return;
+    }
+    let path = dir.join(format!("{}.json", result.session_id));
+    match drivewipe_core::report::json::JsonReportGenerator::with_local_key().generate(result) {
+        Ok(bytes) => {
+            if let Err(e) = std::fs::write(&path, bytes) {
+                eprintln!("Failed to write JSON report {}: {e}", path.display());
+            }
+        }
+        Err(e) => eprintln!("Failed to generate JSON report: {e}"),
     }
 }
 

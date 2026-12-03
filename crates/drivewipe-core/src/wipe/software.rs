@@ -321,7 +321,7 @@ impl WipeMethod for RcmpMethod {
 
 // ── NIST SP 800-88 Clear ────────────────────────────────────────────────────
 
-/// NIST SP 800-88 Rev. 1, *Clear*: a single overwrite of the addressable
+/// NIST SP 800-88 *Clear*: a single overwrite of the addressable
 /// surface with a fixed pattern, verified.
 ///
 /// Clear protects against recovery using standard read commands — it is the
@@ -339,7 +339,7 @@ impl WipeMethod for Nist80088ClearMethod {
         "NIST SP 800-88 Clear"
     }
     fn description(&self) -> &str {
-        "NIST SP 800-88 Rev. 1 Clear: single zero-fill overwrite of all addressable locations, \
+        "NIST SP 800-88 Clear: single zero-fill overwrite of all addressable locations, \
          with full read-back verification"
     }
     fn pass_count(&self) -> u32 {
@@ -347,45 +347,6 @@ impl WipeMethod for Nist80088ClearMethod {
     }
     fn pattern_for_pass(&self, _pass: u32) -> Box<dyn PatternGenerator + Send> {
         boxed(ZeroFill)
-    }
-    fn includes_verification(&self) -> bool {
-        true
-    }
-}
-
-// ── NIST SP 800-88 Purge (overwrite) ────────────────────────────────────────
-
-/// NIST SP 800-88 Rev. 1, *Purge* by overwrite: three passes, verified.
-///
-/// Note that 800-88 prefers a firmware sanitize for Purge — ATA Secure Erase,
-/// NVMe Sanitize, or a cryptographic erase — because host-side overwrites
-/// cannot reach reallocated sectors or flash overprovisioning. This method is
-/// the overwrite-based fallback the standard permits for magnetic media whose
-/// controller does not offer a sanitize command. On an SSD, prefer one of the
-/// firmware methods.
-pub struct Nist80088PurgeMethod;
-
-#[async_trait]
-impl WipeMethod for Nist80088PurgeMethod {
-    fn id(&self) -> &str {
-        "nist-800-88-purge"
-    }
-    fn name(&self) -> &str {
-        "NIST SP 800-88 Purge (overwrite)"
-    }
-    fn description(&self) -> &str {
-        "NIST SP 800-88 Rev. 1 Purge by overwrite: random, zero, random with full read-back \
-         verification. For flash media a firmware sanitize or cryptographic erase is preferred."
-    }
-    fn pass_count(&self) -> u32 {
-        3
-    }
-    fn pattern_for_pass(&self, pass: u32) -> Box<dyn PatternGenerator + Send> {
-        match pass {
-            0 => boxed(RandomFill::new()),
-            1 => boxed(ZeroFill),
-            _ => boxed(RandomFill::new()),
-        }
     }
     fn includes_verification(&self) -> bool {
         true
@@ -546,7 +507,6 @@ pub fn all_software_methods() -> Vec<Box<dyn WipeMethod>> {
         Box::new(HmgEnhancedMethod),
         Box::new(RcmpMethod),
         Box::new(Nist80088ClearMethod),
-        Box::new(Nist80088PurgeMethod),
         Box::new(Afssi5020Method),
         Box::new(Ar380_19Method),
         Box::new(NavsoP5239_26Method),

@@ -201,5 +201,12 @@ fn make_wipe_result() -> WipeResult {
         operator: None,
         warnings: vec![],
         errors: vec![],
+        sanitization_level: drivewipe_core::types::SanitizationLevel::Clear,
+        verification_method: Some(
+            "Full read-back of the final pass against its pattern".to_string(),
+        ),
+        notes: vec![],
+        tool_version: "test".to_string(),
+        device_type: Some(drivewipe_core::types::DriveType::Hdd),
     }
 }

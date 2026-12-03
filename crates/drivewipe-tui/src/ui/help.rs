@@ -36,7 +36,15 @@ pub fn draw(frame: &mut Frame, _app: &mut App) {
 
     let blank = || -> Line { Line::from("") };
 
-    let lines = vec![
+    let shortcuts: String = crate::menu::MenuItem::all(false)
+        .iter()
+        .filter(|i| **i != crate::menu::MenuItem::Quit)
+        .filter_map(|i| i.letter())
+        .map(String::from)
+        .collect::<Vec<_>>()
+        .join("/");
+
+    let mut lines = vec![
         blank(),
         section("Global"),
         binding("?", "Toggle help overlay"),
@@ -45,10 +53,10 @@ pub fn draw(frame: &mut Frame, _app: &mut App) {
         binding("Ctrl-L", "Toggle keyboard lock"),
         blank(),
         section("Main Menu"),
-        binding("1-7 / Enter", "Select menu item"),
+        binding("1-9, 0 / Enter", "Select menu item"),
         binding("Up / k", "Move cursor up"),
         binding("Down / j", "Move cursor down"),
-        binding("w/h/c/p/f/s", "Quick access shortcuts"),
+        binding(&shortcuts, "Quick access shortcuts"),
         blank(),
         section("Drive Selection"),
         binding("Up / k", "Move cursor up"),
@@ -71,22 +79,15 @@ pub fn draw(frame: &mut Frame, _app: &mut App) {
         binding("Esc", "Cancel and go back"),
         binding("Backspace", "Delete last character"),
         blank(),
-        section("Wipe / Clone Dashboard"),
+        section("Wipe Dashboard"),
         binding("PgUp", "Scroll log up"),
         binding("PgDn", "Scroll log down"),
         binding("q", "Cancel operations and quit"),
         blank(),
-        section("Health / Forensic / Partitions"),
+        section("Health / Forensic"),
         binding("Up / Down", "Navigate drives"),
         binding("Enter", "View details"),
         binding("r", "Refresh"),
-        binding("Esc", "Back to main menu"),
-        blank(),
-        section("Clone Setup"),
-        binding("s", "Set source drive"),
-        binding("t", "Set target drive"),
-        binding("m", "Toggle clone mode"),
-        binding("Enter", "Start clone"),
         binding("Esc", "Back to main menu"),
         blank(),
         section("Settings"),
@@ -98,11 +99,26 @@ pub fn draw(frame: &mut Frame, _app: &mut App) {
         binding("n / Enter", "Start a new batch"),
         binding("q", "Quit"),
         blank(),
-        Line::from(Span::styled(
-            "  Press q, Esc, or ? to close this help screen",
-            Style::default().fg(Color::DarkGray),
-        )),
     ];
+    #[cfg(feature = "drive-tools")]
+    lines.extend([
+        section("Clone Setup"),
+        binding("s", "Set source drive"),
+        binding("t", "Set target drive"),
+        binding("m", "Toggle clone mode"),
+        binding("Enter", "Start clone"),
+        binding("Esc", "Back to main menu"),
+        blank(),
+        section("Partitions"),
+        binding("Up / Down", "Navigate drives"),
+        binding("Enter", "Read partition table"),
+        binding("Esc", "Back to main menu"),
+        blank(),
+    ]);
+    lines.push(Line::from(Span::styled(
+        "  Press q, Esc, or ? to close this help screen",
+        Style::default().fg(Color::DarkGray),
+    )));
 
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     frame.render_widget(paragraph, inner);

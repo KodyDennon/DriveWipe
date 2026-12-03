@@ -4,8 +4,13 @@ version = "2.0.5"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Graphical UI for DriveWipe (iced framework)"
+
+[features]
+# Drive cloning and partition screens. Off by default: DriveWipe ships as an
+# erasure tool, and these screens write to drives for other purposes.
+drive-tools = ["drivewipe-core/drive-tools"]
 
 [dependencies]
 crossbeam-channel.workspace = true

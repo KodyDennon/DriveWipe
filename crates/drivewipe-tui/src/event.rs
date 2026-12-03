@@ -91,9 +91,10 @@ impl EventHandler {
         Self { rx }
     }
 
-    /// Receive the next event, blocking until one is available.
-    pub async fn next(&mut self) -> Result<AppEvent, ()> {
-        self.rx.recv().await.ok_or(())
+    /// Receive the next event, waiting until one is available. `None` means
+    /// every event source has shut down.
+    pub async fn next(&mut self) -> Option<AppEvent> {
+        self.rx.recv().await
     }
 }
 

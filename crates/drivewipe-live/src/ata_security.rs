@@ -8,8 +8,8 @@
 //! IDENTIFY DEVICE security-related words:
 //! - Word 82: Command set supported (bit 1 = Security feature set)
 //! - Word 85: Command set enabled (bit 1 = Security enabled)
-//! - Word 89: Time required for Normal Erase (minutes)
-//! - Word 90: Time required for Enhanced Erase (minutes)
+//! - Word 89: Time required for Normal Erase (2-minute units)
+//! - Word 90: Time required for Enhanced Erase (2-minute units)
 //! - Word 128: Security status
 //!   - Bit 0: Security supported
 //!   - Bit 1: Security enabled
@@ -209,36 +209,22 @@ fn query_via_sg_io(device_path: &str) -> Result<AtaSecurityInfo> {
 }
 
 /// Parse IDENTIFY DEVICE data for security information.
+///
+/// Delegates to the core parser so the live environment and the wipe engine
+/// agree on the drive's state (including the two-minute unit of words 89/90).
 pub fn parse_identify_security(identify: &[u8; 512], device_path: &str) -> AtaSecurityInfo {
-    // Word 82 (bytes 164-165): Command set supported.
-    let word82 = u16::from_le_bytes([identify[164], identify[165]]);
-    let security_feature_supported = (word82 & (1 << 1)) != 0;
-
-    // Word 128 (bytes 256-257): Security status.
-    let word128 = u16::from_le_bytes([identify[256], identify[257]]);
-    let supported = (word128 & (1 << 0)) != 0 && security_feature_supported;
-    let enabled = (word128 & (1 << 1)) != 0;
-    let locked = (word128 & (1 << 2)) != 0;
-    let frozen = (word128 & (1 << 3)) != 0;
-    let count_expired = (word128 & (1 << 4)) != 0;
-    let enhanced_erase_supported = (word128 & (1 << 5)) != 0;
-
-    // Word 89 (bytes 178-179): Normal erase time.
-    let erase_time_normal_min = u16::from_le_bytes([identify[178], identify[179]]);
-
-    // Word 90 (bytes 180-181): Enhanced erase time.
-    let erase_time_enhanced_min = u16::from_le_bytes([identify[180], identify[181]]);
-
+    let s = drivewipe_core::wipe::firmware::ata::AtaSecurityStatus::parse(identify);
+    let minutes = |m: Option<u32>| m.map_or(0, |v| v.min(u32::from(u16::MAX)) as u16);
     let info = AtaSecurityInfo {
         device: device_path.to_string(),
-        supported,
-        enabled,
-        locked,
-        frozen,
-        count_expired,
-        enhanced_erase_supported,
-        erase_time_normal_min,
-        erase_time_enhanced_min,
+        supported: s.supported,
+        enabled: s.enabled,
+        locked: s.locked,
+        frozen: s.frozen,
+        count_expired: s.count_expired,
+        enhanced_erase_supported: s.enhanced_supported,
+        erase_time_normal_min: minutes(s.normal_erase_minutes),
+        erase_time_enhanced_min: minutes(s.enhanced_erase_minutes),
         summary: String::new(),
     };
 
@@ -325,8 +311,8 @@ mod tests {
         // Word 128: supported=1, enhanced_erase=1
         data[256] = 0x21; // bits 0 and 5
         data[257] = 0x00;
-        // Word 89: normal erase time = 30 minutes
-        data[178] = 30;
+        // Word 89: normal erase time = 15 two-minute units = 30 minutes
+        data[178] = 15;
         data[179] = 0;
 
         let info = parse_identify_security(&data, "/dev/sda");

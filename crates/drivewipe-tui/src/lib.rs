@@ -17,6 +17,7 @@ use ratatui::prelude::*;
 
 pub mod app;
 pub mod event;
+pub mod menu;
 pub mod ui;
 pub mod widgets;
 

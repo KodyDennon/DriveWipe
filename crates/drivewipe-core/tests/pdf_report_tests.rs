@@ -39,6 +39,13 @@ fn sample_result(passes: usize, warnings: Vec<String>) -> WipeResult {
         operator: Some("A. Technician".to_string()),
         warnings,
         errors: vec![],
+        sanitization_level: drivewipe_core::types::SanitizationLevel::Clear,
+        verification_method: Some(
+            "Full read-back of the final pass against its pattern".to_string(),
+        ),
+        notes: vec![],
+        tool_version: "test".to_string(),
+        device_type: Some(drivewipe_core::types::DriveType::Hdd),
     }
 }
 
@@ -206,6 +213,37 @@ fn a_failed_wipe_says_so_on_the_certificate() {
     assert!(
         text.contains("VERIFICATION FAILED"),
         "the failing pass must be identified:\n{text}"
+    );
+}
+
+#[test]
+fn a_signed_report_puts_its_key_on_the_certificate() {
+    use drivewipe_core::report::json::JsonReportGenerator;
+
+    let key = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+    let key_id = drivewipe_core::report::signing::key_id(&key.verifying_key());
+    let report = JsonReportGenerator::with_key(key)
+        .report(&sample_result(1, vec![]))
+        .unwrap();
+    let signed = PdfReportGenerator.certificate(&report).unwrap();
+    assert_structurally_valid(&signed);
+
+    let unsigned_report = JsonReportGenerator::default()
+        .report(&sample_result(1, vec![]))
+        .unwrap();
+    let unsigned = PdfReportGenerator.certificate(&unsigned_report).unwrap();
+    assert_structurally_valid(&unsigned);
+
+    let (Some(signed), Some(unsigned)) = (extract_text(&signed), extract_text(&unsigned)) else {
+        eprintln!("skipping text checks: pdftotext not installed");
+        return;
+    };
+    for expected in ["DIGITAL SIGNATURE", "ED25519", &key_id, "verify-report"] {
+        assert!(signed.contains(expected), "missing {expected:?}:\n{signed}");
+    }
+    assert!(
+        unsigned.contains("Not signed"),
+        "an unsigned report must say so:\n{unsigned}"
     );
 }
 

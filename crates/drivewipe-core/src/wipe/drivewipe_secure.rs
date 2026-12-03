@@ -4,10 +4,10 @@ use async_trait::async_trait;
 use crossbeam_channel::Sender;
 use uuid::Uuid;
 
-use super::WipeMethod;
 use super::firmware::FirmwareWipe;
 use super::firmware::{ata, nvme};
 use super::patterns::{PatternGenerator, RandomFill, ZeroFill};
+use super::{StageReport, WipeMethod};
 use crate::progress::ProgressEvent;
 use crate::types::DriveInfo;
 
@@ -18,15 +18,15 @@ fn boxed<P: PatternGenerator + Send + 'static>(p: P) -> Box<dyn PatternGenerator
 /// Try each firmware erase in order, stopping at the first that succeeds.
 ///
 /// Runs before the overwrite passes so the passes leave the final, verifiable
-/// pattern on the surface. Every outcome is advisory — an unsupported or
-/// rejected command is reported and the software passes carry the wipe.
+/// pattern on the surface. A rejected command is reported as a warning and the
+/// software passes carry the wipe; a completed one records its level.
 async fn try_firmware_sanitize(
     candidates: &[&dyn FirmwareWipe],
     drive: &DriveInfo,
     session_id: Uuid,
     progress_tx: &Sender<ProgressEvent>,
-) -> Vec<String> {
-    let mut notes = Vec::new();
+) -> StageReport {
+    let mut report = StageReport::default();
 
     for fw in candidates {
         if !fw.is_supported(drive) {
@@ -34,26 +34,28 @@ async fn try_firmware_sanitize(
         }
         match fw.execute(drive, session_id, progress_tx).await {
             Ok(()) => {
-                notes.push(format!(
-                    "Controller sanitize succeeded via {} before overwrite passes",
+                let level = fw.sanitization_level(drive);
+                report.notes.push(format!(
+                    "Controller sanitize via {} completed before the overwrite passes ({level})",
                     fw.name()
                 ));
-                return notes;
+                report.firmware_level = Some(level);
+                return report;
             }
             Err(e) => {
-                notes.push(format!("Controller sanitize via {} failed: {e}", fw.name()));
+                report
+                    .warnings
+                    .push(format!("Controller sanitize via {} failed: {e}", fw.name()));
             }
         }
     }
 
-    if notes.is_empty() {
-        notes.push(
-            "No controller sanitize command available for this drive; relying on overwrite \
-             passes alone, which cannot reach spare or overprovisioned blocks"
-                .to_string(),
-        );
-    }
-    notes
+    report.warnings.push(
+        "No controller sanitize completed on this drive; the overwrite passes alone cannot \
+         reach spare or overprovisioned blocks, so this wipe reaches Clear, not Purge"
+            .to_string(),
+    );
+    report
 }
 
 /// Issue a whole-device TRIM after the overwrite passes.
@@ -61,14 +63,14 @@ async fn try_firmware_sanitize(
 /// Lets the controller erase flash blocks the host cannot address. Safe to run
 /// before verification: a discarded range reads back as zeros or as the last
 /// data written, and every method using this ends on a zero pass.
-fn trim_whole_device(drive: &DriveInfo) -> Vec<String> {
+fn trim_whole_device(drive: &DriveInfo) -> StageReport {
     if !drive.supports_trim {
-        return vec!["Drive does not report TRIM support; skipping discard".to_string()];
+        return StageReport::note("Drive does not report TRIM support; discard skipped");
     }
 
     match crate::io::discard_all(&drive.path, drive.capacity) {
-        Ok(()) => vec![format!("TRIM issued across all {} bytes", drive.capacity)],
-        Err(e) => vec![format!("TRIM failed (wipe unaffected): {e}")],
+        Ok(()) => StageReport::note(format!("TRIM issued across all {} bytes", drive.capacity)),
+        Err(e) => StageReport::warning(format!("TRIM failed (overwrite unaffected): {e}")),
     }
 }
 
@@ -142,7 +144,7 @@ impl WipeMethod for DriveWipeSecureSataSsd {
         drive: &DriveInfo,
         session_id: Uuid,
         progress_tx: &Sender<ProgressEvent>,
-    ) -> Vec<String> {
+    ) -> StageReport {
         try_firmware_sanitize(
             &[&ata::AtaEnhancedSecureErase, &ata::AtaSecureErase],
             drive,
@@ -157,7 +159,7 @@ impl WipeMethod for DriveWipeSecureSataSsd {
         drive: &DriveInfo,
         _session_id: Uuid,
         _progress_tx: &Sender<ProgressEvent>,
-    ) -> Vec<String> {
+    ) -> StageReport {
         trim_whole_device(drive)
     }
 }
@@ -200,7 +202,7 @@ impl WipeMethod for DriveWipeSecureNvme {
         drive: &DriveInfo,
         session_id: Uuid,
         progress_tx: &Sender<ProgressEvent>,
-    ) -> Vec<String> {
+    ) -> StageReport {
         try_firmware_sanitize(
             &[
                 &nvme::NvmeSanitizeBlock,
@@ -219,7 +221,7 @@ impl WipeMethod for DriveWipeSecureNvme {
         drive: &DriveInfo,
         _session_id: Uuid,
         _progress_tx: &Sender<ProgressEvent>,
-    ) -> Vec<String> {
+    ) -> StageReport {
         trim_whole_device(drive)
     }
 }
@@ -261,7 +263,7 @@ impl WipeMethod for DriveWipeSecureUsb {
         drive: &DriveInfo,
         _session_id: Uuid,
         _progress_tx: &Sender<ProgressEvent>,
-    ) -> Vec<String> {
+    ) -> StageReport {
         // USB bridges block firmware erase, but many pass TRIM through.
         trim_whole_device(drive)
     }

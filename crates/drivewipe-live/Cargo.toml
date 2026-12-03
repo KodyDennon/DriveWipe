@@ -4,7 +4,7 @@ version = "2.0.5"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Live environment capabilities for DriveWipe — HPA/DCO detection, kernel module interface, ATA security, DMA I/O"
 
 [dependencies]

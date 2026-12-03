@@ -13,7 +13,7 @@ pub enum SettingKind {
         toggle: fn(&mut DriveWipeConfig),
     },
     /// Cycles between named values. Rendering a two-state setting as ON/OFF
-    /// only works when one state is plainly "off"; "Interface Mode [ON]" says
+    /// only works when one state is plainly "off"; `Interface Mode [ON]` says
     /// nothing, so named choices get their own kind.
     Choice {
         display: fn(&DriveWipeConfig) -> String,

@@ -1,3 +1,4 @@
+#[cfg(feature = "drive-tools")]
 pub mod clone;
 pub mod forensic;
 pub mod health;
@@ -5,8 +6,10 @@ pub mod info;
 pub mod list;
 pub mod live;
 pub mod methods;
+#[cfg(feature = "drive-tools")]
 pub mod partition;
 pub mod profile;
+pub mod psid;
 pub mod queue;
 pub mod report;
 pub mod resume;

@@ -156,7 +156,7 @@ impl EraseLevel {
             EraseLevel::Standard => match (drive.drive_type, drive.transport) {
                 (_, Transport::Usb) => "DriveWipe Secure USB (overwrite + verification)",
                 (DriveType::Nvme | DriveType::Ssd, _) => {
-                    "NIST SP 800-88 Purge (controller sanitize + overwrite)"
+                    "Controller sanitize + verified overwrite (report states Purge or Clear)"
                 }
                 _ => "NIST SP 800-88 Clear",
             },

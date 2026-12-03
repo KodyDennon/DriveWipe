@@ -4,7 +4,7 @@ version = "2.0.5"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-license-file.workspace = true
+license.workspace = true
 description = "Command-line interface for DriveWipe"
 
 [[bin]]
@@ -18,6 +18,13 @@ pdf-report = ["drivewipe-core/pdf-report"]
 # where the windowing stack is unavailable or unwanted; the CLI and TUI are
 # unaffected.
 gui = ["dep:drivewipe-gui"]
+# Drive cloning and partition editing. Off by default: DriveWipe ships as an
+# erasure tool, and these commands write to drives for other purposes.
+drive-tools = [
+    "drivewipe-core/drive-tools",
+    "drivewipe-tui/drive-tools",
+    "drivewipe-gui?/drive-tools",
+]
 
 [dependencies]
 drivewipe-core = { path = "../drivewipe-core" }
@@ -36,6 +43,7 @@ log.workspace = true
 env_logger.workspace = true
 ctrlc.workspace = true
 anyhow.workspace = true
+hex.workspace = true
 toml.workspace = true
 tokio.workspace = true
 

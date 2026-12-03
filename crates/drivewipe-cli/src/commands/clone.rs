@@ -1,8 +1,8 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use dialoguer::Confirm;
+use dialoguer::{Confirm, Password};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use drivewipe_core::clone::{CloneConfig, CloneMode, CompressionMode};
@@ -32,6 +32,40 @@ pub async fn run(
         }
     };
 
+    // Image mode writes an image file unless the target is an existing
+    // device, in which case it restores the image onto it.
+    let target_path = PathBuf::from(target);
+    let restoring = clone_mode == CloneMode::Image
+        && target_path.extension().and_then(|s| s.to_str()) != Some("dwc")
+        && target_path.exists()
+        && !target_path.is_file();
+    let writes_device = clone_mode != CloneMode::Image || restoring;
+
+    if Path::new(source) == target_path {
+        anyhow::bail!("Source and target are the same: {source}");
+    }
+    if writes_device {
+        refuse_boot_drive(&target_path).await?;
+    }
+
+    // Asked for rather than taken as an argument, so it stays out of shell
+    // history and the process list.
+    let password = if encrypt {
+        let prompt = Password::new().with_prompt("Image password");
+        let prompt = if restoring {
+            prompt
+        } else {
+            prompt.with_confirmation("Repeat the password", "The passwords do not match")
+        };
+        Some(
+            prompt
+                .interact()
+                .context("Failed to read the image password")?,
+        )
+    } else {
+        None
+    };
+
     let compression = if compress {
         CompressionMode::Zstd
     } else {
@@ -44,7 +78,7 @@ pub async fn run(
         mode: clone_mode,
         compression,
         encrypt,
-        password: None,
+        password,
         verify: true,
         block_size: 4 * 1024 * 1024,
         bandwidth_limit_bps: None,
@@ -141,13 +175,9 @@ pub async fn run(
             .await
         }
         CloneMode::Image => {
-            // Determine if we are creating or restoring
             let source_path = PathBuf::from(source);
-            let target_path = PathBuf::from(target);
 
-            if target_path.extension().and_then(|s| s.to_str()) == Some("dwc")
-                || (!target_path.exists() || target_path.is_file())
-            {
+            if !restoring {
                 // Clone to image
                 let mut source_device = drivewipe_core::io::open_device(&source_path, false)
                     .context("Failed to open source device")?;
@@ -200,4 +230,19 @@ pub async fn run(
             anyhow::bail!("Clone failed: {}", e);
         }
     }
+}
+
+/// Refuse to write over the drive the running system booted from.
+async fn refuse_boot_drive(target: &Path) -> Result<()> {
+    let info = drivewipe_core::drive::create_enumerator()
+        .inspect(target)
+        .await
+        .with_context(|| format!("Failed to inspect target {}", target.display()))?;
+    if info.is_boot_drive {
+        anyhow::bail!(
+            "Refusing to write to boot/system drive {}. Nothing was written.",
+            target.display()
+        );
+    }
+    Ok(())
 }

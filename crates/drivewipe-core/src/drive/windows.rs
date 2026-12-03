@@ -300,6 +300,14 @@ mod imp {
 
         let is_boot_drive = detect_boot_drive(path);
 
+        // ATA security state from IDENTIFY DEVICE (needs Administrator).
+        let ata_security = if transport == Transport::Sata {
+            crate::wipe::firmware::ata::query_security(path)
+                .map_or(AtaSecurityState::NotSupported, |s| s.state())
+        } else {
+            AtaSecurityState::NotSupported
+        };
+
         Ok(DriveInfo {
             path: path.to_path_buf(),
             model,
@@ -312,7 +320,7 @@ mod imp {
             transport,
             is_boot_drive,
             is_removable,
-            ata_security: AtaSecurityState::NotSupported,
+            ata_security,
             hidden_areas: HiddenAreaInfo::default(),
             supports_trim: is_ssd || transport == Transport::Nvme,
             is_sed: false,

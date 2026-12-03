@@ -5,7 +5,10 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use drivewipe_core::config::DriveWipeConfig;
+use drivewipe_core::drive::create_enumerator;
 use drivewipe_core::session::CancellationToken;
+
+use super::wipe::ExpectedDrive;
 
 // ── Queue data model ────────────────────────────────────────────────────────
 
@@ -14,6 +17,10 @@ pub struct QueueEntry {
     pub device: String,
     pub method: String,
     pub status: QueueEntryStatus,
+    /// The drive that was confirmed at `queue add`. The queued wipe only runs
+    /// if the drive at `device` is still that drive.
+    #[serde(default)]
+    pub drive: Option<ExpectedDrive>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,33 +88,57 @@ fn save_queue(config: &DriveWipeConfig, queue: &WipeQueue) -> Result<()> {
 pub async fn add(config: &DriveWipeConfig, device: &str, method: &str) -> Result<()> {
     // Validate that the method exists.
     let registry = drivewipe_core::wipe::WipeMethodRegistry::new();
-    if registry.get(method).is_none() {
+    let Some(method_ref) = registry.get(method) else {
         bail!("Unknown wipe method: {method}");
+    };
+
+    // Queued wipes run later without a prompt, so the drive is identified and
+    // confirmed now, and only that drive is wiped when the queue runs.
+    let drive = create_enumerator()
+        .inspect(std::path::Path::new(device))
+        .await
+        .with_context(|| format!("Failed to inspect device {device}"))?;
+    if drive.is_boot_drive {
+        bail!("Refusing to queue boot/system drive {device}");
+    }
+    if drive.serial.trim().is_empty() {
+        bail!(
+            "{device} reports no serial number, so a queued wipe could not confirm it is still \
+             the same drive when the queue runs. Wipe it directly with `drivewipe wipe`."
+        );
     }
 
     let mut queue = load_queue(config)?;
+    let expected = ExpectedDrive::of(&drive);
 
     // Check for duplicates.
-    if queue
-        .entries
-        .iter()
-        .any(|e| e.device == device && e.status == QueueEntryStatus::Pending)
-    {
+    if queue.entries.iter().any(|e| {
+        e.status == QueueEntryStatus::Pending
+            && (e.device == device || e.drive.as_ref() == Some(&expected))
+    }) {
         bail!("Device {device} is already in the queue with status Pending");
+    }
+
+    if !crate::confirm::run_confirmation(&drive, method_ref.name())? {
+        println!("Not queued.");
+        return Ok(());
     }
 
     queue.entries.push(QueueEntry {
         device: device.to_string(),
         method: method.to_string(),
         status: QueueEntryStatus::Pending,
+        drive: Some(expected),
     });
 
     save_queue(config, &queue)?;
 
     println!(
-        "{} Added {} (method: {}) to the wipe queue.",
+        "{} Added {} ({} {}, method: {}) to the wipe queue.",
         console::style("+").green().bold(),
         device,
+        drive.model,
+        drive.serial,
         method,
     );
 
@@ -173,17 +204,33 @@ pub async fn start(
             let cfg = config.clone();
             let dev = entry.device.clone();
             let mth = entry.method.clone();
+            let expected = entry.drive.clone();
 
             set.spawn(async move {
-                let res = super::wipe::run(
-                    &cfg, &ct, &dev, &mth, true,  // force
-                    true,  // yes_i_know
-                    None,  // verify override
-                    false, // verify_each_pass (config decides for queued jobs)
-                    None,  // pdf report
-                    false, // dry_run
-                )
-                .await;
+                let res = match expected {
+                    // Entries written by older versions carry no drive
+                    // identity and are never run unattended.
+                    None => Err(anyhow::anyhow!(
+                        "queued without a confirmed drive identity; remove it and add it again \
+                         with `drivewipe queue add`"
+                    )),
+                    Some(expected) => {
+                        super::wipe::run(
+                            &cfg,
+                            &ct,
+                            &dev,
+                            &mth,
+                            true,  // force: confirmed at `queue add`
+                            true,  // yes_i_know
+                            None,  // verify override
+                            false, // verify_each_pass (config decides for queued jobs)
+                            None,  // pdf report
+                            false, // dry_run
+                            Some(&expected),
+                        )
+                        .await
+                    }
+                };
                 (idx, res)
             });
         }

@@ -11,8 +11,9 @@ use crate::error::{DriveWipeError, Result};
 use crate::io::{DEFAULT_BLOCK_SIZE, DeviceWrapper, RawDeviceIo, allocate_aligned_buffer};
 use crate::progress::ProgressEvent;
 use crate::resume::WipeState;
+use crate::resume::state::PassSeed;
 use crate::types::*;
-use crate::verify::{Verifier, pattern_verify::PatternVerifier};
+use crate::verify::{Verifier, markers::MarkerPlan, pattern_verify::PatternVerifier};
 use crate::wipe::WipeMethod;
 
 /// A cooperative cancellation token that can be shared across threads.
@@ -243,6 +244,27 @@ impl WipeSession {
         if self.method.is_firmware() {
             log::debug!("[SESSION] Executing firmware method");
             let fw_start = Instant::now();
+            let mut warnings: Vec<String> = Vec::new();
+            let mut notes: Vec<String> = Vec::new();
+
+            // A method that is going to refuse must do so before the
+            // markers below are written to the drive.
+            self.method.firmware_preflight(&self.drive_info)?;
+
+            // Arm marker verification before the drive erases itself: the
+            // markers are the only host-visible proof the erase happened.
+            let markers = MarkerPlan::new(session_id, total_bytes, device.block_size());
+            let armed = match markers.arm(device) {
+                Ok(()) => true,
+                Err(e) => {
+                    warnings.push(format!(
+                        "Marker verification could not be set up ({e}); the erase result \
+                         cannot be verified, so no sanitization level is claimed"
+                    ));
+                    false
+                }
+            };
+
             let _ = progress_tx.send(ProgressEvent::FirmwareEraseStarted {
                 session_id,
                 method_name: self.method.name().to_string(),
@@ -254,35 +276,68 @@ impl WipeSession {
                 .await;
 
             if let Some(result) = fw_result {
-                let fw_duration = fw_start.elapsed().as_secs_f64();
+                let mut errors = Vec::new();
+                let mut verification_passed = None;
+                let mut verification_method = None;
+                let mut level = SanitizationLevel::None;
 
-                let (outcome, errors) = match &result {
-                    Ok(()) => {
+                let outcome = match result {
+                    Ok(report) => {
+                        notes.extend(report.notes);
+                        warnings.extend(report.warnings);
                         let _ = progress_tx.send(ProgressEvent::FirmwareEraseCompleted {
                             session_id,
-                            duration_secs: fw_duration,
+                            duration_secs: fw_start.elapsed().as_secs_f64(),
                         });
-                        let _ = progress_tx.send(ProgressEvent::Completed {
-                            session_id,
-                            outcome: WipeOutcome::Success,
-                            duration_secs: fw_duration,
-                        });
-                        (WipeOutcome::Success, vec![])
+
+                        if armed {
+                            let check = markers.check(device);
+                            verification_method = Some(markers.method_description());
+                            verification_passed = Some(check.passed());
+                            if !check.passed() {
+                                errors.push(check.describe_failure());
+                            }
+                        }
+
+                        match verification_passed {
+                            Some(true) => {
+                                level = report.firmware_level.unwrap_or_else(|| {
+                                    self.method.sanitization_level(&self.drive_info)
+                                });
+                                if warnings.is_empty() {
+                                    WipeOutcome::Success
+                                } else {
+                                    WipeOutcome::SuccessWithWarnings
+                                }
+                            }
+                            Some(false) => WipeOutcome::Failed,
+                            None => WipeOutcome::SuccessWithWarnings,
+                        }
                     }
                     Err(e) => {
-                        let err_msg = e.to_string();
-                        let _ = progress_tx.send(ProgressEvent::Error {
-                            session_id,
-                            message: err_msg.clone(),
-                        });
-                        let _ = progress_tx.send(ProgressEvent::Completed {
-                            session_id,
-                            outcome: WipeOutcome::Failed,
-                            duration_secs: fw_duration,
-                        });
-                        (WipeOutcome::Failed, vec![err_msg])
+                        errors.push(e.to_string());
+                        WipeOutcome::Failed
                     }
                 };
+
+                let fw_duration = fw_start.elapsed().as_secs_f64();
+                for message in &errors {
+                    let _ = progress_tx.send(ProgressEvent::Error {
+                        session_id,
+                        message: message.clone(),
+                    });
+                }
+                for message in &warnings {
+                    let _ = progress_tx.send(ProgressEvent::Warning {
+                        session_id,
+                        message: message.clone(),
+                    });
+                }
+                let _ = progress_tx.send(ProgressEvent::Completed {
+                    session_id,
+                    outcome,
+                    duration_secs: fw_duration,
+                });
 
                 return Ok(WipeResult {
                     session_id,
@@ -297,13 +352,18 @@ impl WipeSession {
                     total_bytes_written: 0,
                     total_duration_secs: fw_duration,
                     average_throughput_mbps: 0.0,
-                    verification_passed: None,
+                    verification_passed,
                     started_at,
                     completed_at: Utc::now(),
                     hostname: hostname.clone(),
                     operator: self.config.operator_name.clone(),
-                    warnings: vec![],
+                    warnings,
                     errors,
+                    sanitization_level: level,
+                    verification_method,
+                    notes,
+                    tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                    device_type: Some(self.drive_info.drive_type),
                 });
             }
         }
@@ -319,13 +379,35 @@ impl WipeSession {
         let mut last_pattern: Option<Box<dyn crate::wipe::patterns::PatternGenerator + Send>> =
             None;
 
-        for note in self
-            .method
-            .before_passes(&self.drive_info, session_id, progress_tx)
-            .await
-        {
-            log::info!("[SESSION] pre-pass: {}", note);
-            warnings.push(note);
+        // Notes and warnings from stages that already ran in an earlier,
+        // interrupted run of this session.
+        let mut notes: Vec<String> = wipe_state.stage_notes.clone();
+        warnings.extend(wipe_state.stage_warnings.iter().cloned());
+        let mut firmware_level = wipe_state.firmware_level;
+
+        // The pre-pass stage (a controller sanitize, for hybrid methods) runs
+        // once per session. Repeating it on resume would erase the part of the
+        // current pass that was already written.
+        if !wipe_state.pre_passes_done {
+            let pre = self
+                .method
+                .before_passes(&self.drive_info, session_id, progress_tx)
+                .await;
+            for note in &pre.notes {
+                log::info!("[SESSION] pre-pass: {}", note);
+            }
+            notes.extend(pre.notes.iter().cloned());
+            warnings.extend(pre.warnings.iter().cloned());
+            if pre.firmware_level.is_some() {
+                firmware_level = pre.firmware_level;
+            }
+            wipe_state.pre_passes_done = true;
+            wipe_state.firmware_level = firmware_level;
+            wipe_state.stage_notes = pre.notes;
+            wipe_state.stage_warnings = pre.warnings;
+            if let Err(e) = wipe_state.save(&sessions_dir) {
+                log::warn!("Failed to save wipe state after pre-pass stage: {}", e);
+            }
         }
 
         log::debug!("[SESSION] Starting software method pass loop");
@@ -361,17 +443,42 @@ impl WipeSession {
             let mut pattern = self.method.pattern_for_pass(pass_0idx);
             let pattern_name = pattern.name().to_string();
 
+            // A resumed random pass must continue the keystream it started
+            // with, or the pass is a splice of two streams and fails
+            // verification. Without a recorded seed it restarts from zero.
+            let mut resume_offset = if pass_1idx == start_pass_1indexed {
+                start_offset
+            } else {
+                0
+            };
+            if resume_offset > 0 && pattern.random_seed().is_some() {
+                let restored = match &wipe_state.pass_seed {
+                    Some(seed) if seed.pass == pass_1idx => {
+                        pattern.restore_seed(seed.key, seed.nonce)
+                    }
+                    _ => false,
+                };
+                if !restored {
+                    notes.push(format!(
+                        "Pass {pass_1idx} restarted from the beginning: its random seed was not \
+                         recorded by the interrupted run"
+                    ));
+                    resume_offset = 0;
+                }
+            }
+            wipe_state.pass_seed = pattern.random_seed().map(|(key, nonce)| PassSeed {
+                pass: pass_1idx,
+                key,
+                nonce,
+            });
+
             let _ = progress_tx.send(ProgressEvent::PassStarted {
                 session_id,
                 pass_number: pass_1idx,
                 pass_name: pattern_name.clone(),
             });
 
-            let mut bytes_written_this_pass: u64 = if pass_1idx == start_pass_1indexed {
-                start_offset
-            } else {
-                0
-            };
+            let mut bytes_written_this_pass: u64 = resume_offset;
 
             let mut last_state_save = Instant::now();
             let mut last_progress_update = Instant::now();
@@ -437,6 +544,11 @@ impl WipeSession {
                         operator: self.config.operator_name.clone(),
                         warnings,
                         errors: vec![],
+                        sanitization_level: SanitizationLevel::None,
+                        verification_method: None,
+                        notes,
+                        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+                        device_type: Some(self.drive_info.drive_type),
                     });
                 }
 
@@ -638,14 +750,15 @@ impl WipeSession {
             }
         }
 
-        for note in self
+        let post = self
             .method
             .after_passes(&self.drive_info, session_id, progress_tx)
-            .await
-        {
+            .await;
+        for note in &post.notes {
             log::info!("[SESSION] post-pass: {}", note);
-            warnings.push(note);
         }
+        notes.extend(post.notes);
+        warnings.extend(post.warnings);
 
         // ── Verification phase ─────────────────────────────────────────
         // Every pattern is offset-addressable and reproducible, so a single
@@ -707,9 +820,8 @@ impl WipeSession {
 
         // Determine outcome
         let outcome = match verification_passed {
-            Some(true) => WipeOutcome::Success,
             Some(false) => WipeOutcome::Failed,
-            None => {
+            Some(true) | None => {
                 if warnings.is_empty() {
                     WipeOutcome::Success
                 } else {
@@ -717,6 +829,25 @@ impl WipeSession {
                 }
             }
         };
+
+        // A level is only claimed for a wipe whose verification passed. The
+        // overwrite reaches the method's own level; a controller sanitize that
+        // completed before the passes can raise it.
+        let sanitization_level = if verification_passed == Some(true) {
+            self.method
+                .sanitization_level(&self.drive_info)
+                .max(firmware_level.unwrap_or(SanitizationLevel::None))
+        } else {
+            notes.push("Not verified: no NIST SP 800-88 sanitization level is claimed".to_string());
+            SanitizationLevel::None
+        };
+        let verification_method = verification_passed.map(|_| {
+            if self.verify_each_pass {
+                "Full read-back of every pass against its pattern".to_string()
+            } else {
+                "Full read-back of the final pass against its pattern".to_string()
+            }
+        });
 
         let total_duration = session_start.elapsed().as_secs_f64();
         let avg_throughput = if total_duration > 0.0 {
@@ -756,6 +887,11 @@ impl WipeSession {
             operator: self.config.operator_name.clone(),
             warnings,
             errors: vec![],
+            sanitization_level,
+            verification_method,
+            notes,
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            device_type: Some(self.drive_info.drive_type),
         })
     }
 }
