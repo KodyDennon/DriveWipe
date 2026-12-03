@@ -246,15 +246,20 @@ jobs:
           cp live/pxe/README.md live-dist/pxe/
 
           cd live-dist
-          tar czf "../drivewipe-live-${TAG}-pxe.tar.gz" pxe/
+          tar czf "drivewipe-live-${TAG}-pxe.tar.gz" pxe/
 
+      # Both files sit directly in live-dist/, so the artifact holds them at
+      # its top level. The release job publishes only top-level files: when
+      # the ISO and the PXE archive lived in different folders, the artifact
+      # kept the ISO under live-dist/ and 3.0.1 shipped without it.
       - name: Upload Live artifacts
         uses: actions/upload-artifact@v7
         with:
           name: drivewipe-live
+          if-no-files-found: error
           path: |
             live-dist/drivewipe-live-*.iso
-            drivewipe-live-*-pxe.tar.gz
+            live-dist/drivewipe-live-*-pxe.tar.gz
 
   release:
     name: Create Release
@@ -281,6 +286,14 @@ jobs:
           # Every published artifact must be covered. A narrower glob silently
           # left the desktop archives (DriveWipe-*) unchecksummed while the
           # release notes still told users to verify against this file.
+          # Only top-level files are published, so a file in a subfolder would
+          # be silently dropped from the release. Fail instead.
+          nested="$(find . -mindepth 2 -type f)"
+          if [ -n "$nested" ]; then
+            echo "::error::artifacts in subfolders would not be published:"
+            echo "$nested"
+            exit 1
+          fi
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%P\n' \
             | sort \
             | xargs -r sha256sum > SHA256SUMS.txt

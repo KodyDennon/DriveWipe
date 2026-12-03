@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The 3.0.1 release published without its live ISO**, though the build had
+  made and boot-tested it. The workflow stored the ISO one folder down inside
+  its build artifact, and the release step publishes only top-level files. Both
+  live files now sit at the top level, and the release step fails if any
+  artifact would be left out.
+
 ## [3.0.1] - 2026-12-02
 
 The live image boots. 3.0.0 was tagged but never released: its release build
